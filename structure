@@ -1,0 +1,18 @@
+airbridge/
+├── PROTOCOL.md                  # message formats, shared by both apps
+├── mac/
+│   ├── App/                     # menu bar app, entry point
+│   ├── Ble/PeripheralService    # advertise + GATT server (CoreBluetooth)
+│   ├── Wifi/HotspotJoiner       # scan + join SSID (CoreWLAN)
+│   ├── Transfer/FileClient      # TCP connect, send/receive file
+│   ├── Crypto/Session           # key exchange, AES-GCM
+│   ├── Session/Controller       # state machine tying it together
+│   └── UI/                      # menu bar, accept prompt, progress
+└── android/
+    ├── service/ForegroundService    # keeps BLE scanning alive
+    ├── ble/CentralScanner           # scan + GATT client
+    ├── wifi/HotspotManager          # LocalOnlyHotspot start/stop
+    ├── transfer/FileServer          # ServerSocket, send/receive file
+    ├── crypto/Session               # same scheme as Mac
+    ├── session/Controller           # state machine
+    └── ui/                          # share-sheet target, accept prompt, progress

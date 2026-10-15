@@ -1,0 +1,32 @@
+PHASE 1: DISCOVERY (always running, cheap)
+  Mac:    advertise over BLE, wait
+  Phone:  foreground service scans in low-power mode
+  Phone:  sees Mac -> shows "Mac nearby"
+
+PHASE 2: OFFER
+  Sender: user picks file -> sends OFFER (name, size)
+  Receiver: shows prompt "Accept file X?"
+  Receiver: sends ACCEPT or REJECT       -> REJECT ends the session
+
+PHASE 3: KEY EXCHANGE
+  Both:   exchange public keys over BLE, derive a shared session key
+          (ECDH). Optionally show a short code on both screens to
+          confirm they're talking to the right device.
+
+PHASE 4: LINK SETUP
+  Phone:  start LocalOnlyHotspot -> get SSID + password
+  Phone:  send LINK_READY (SSID, password, port) over BLE
+  Mac:    scan for that SSID, join it via CoreWLAN
+  Mac:    reach the phone at the hotspot's gateway IP
+
+PHASE 5: TRANSFER
+  Phone:  TCP server listening on the port
+  Mac:    connects, both sides prove they hold the session key
+  Sender: streams file in encrypted chunks
+  Receiver: verifies integrity (hash), writes to disk, shows progress
+
+PHASE 6: CLEANUP
+  Both:   send DONE
+  Phone:  stop hotspot
+  Mac:    drop the temp network, rejoin the previous Wi-Fi
+  Both:   return to PHASE 1
