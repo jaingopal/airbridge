@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <Button
+        android:id="@+id/btnToggleHotspot"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Start Hotspot" />
+
+    <TextView
+        android:id="@+id/tvSsid"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:text="SSID: Not Started"
+        android:textSize="16sp" />
+
+    <TextView
+        android:id="@+id/tvPassword"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Password: Not Started"
+        android:textSize="16sp" />
+
+    <TextView
+        android:id="@+id/tvBand"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Band: Not Started"
+        android:textSize="16sp"
+        android:textStyle="bold" />
+
+</LinearLayout>

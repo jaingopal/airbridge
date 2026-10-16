@@ -1,0 +1,90 @@
+Phase 0: Setup (half a day)
+Tools: Xcode on the Mac, Android Studio for the phone.
+Create two empty projects: a macOS menu bar app (Swift) and an Android app (Kotlin).
+Write PROTOCOL.md with the message types from the earlier design. Keep it to one page and refine it as you learn.
+Use a physical phone for Android. BLE and hotspot APIs don't work reliably on emulators.
+Phase 1: Risk checks (do these first)
+
+The two biggest unknowns are whether Android's LocalOnlyHotspot gives you 5 GHz and whether the Mac can join it from code. Prove both before building the rest.
+
+Step 1: LocalOnlyHotspot band test
+
+In the Android app, add a button that starts LocalOnlyHotspot and displays the SSID, password and band.
+Join it manually from the Mac and run iperf3 again.
+If it's 5 GHz, continue. If it's 2.4 GHz, you know now, before investing in the rest. The fallback is a user-started regular hotspot.
+
+Step 2: Mac joins a network from code
+
+In the Mac app, use CoreWLAN to scan for a given SSID and join it with a password.
+Handle the location permission prompt.
+Test it joining your phone's hotspot and then returning to your normal Wi-Fi.
+
+Step 3: Raw TCP over that link
+
+The phone runs a ServerSocket and the Mac connects and sends a few bytes.
+This proves the data path with hardcoded credentials, before any BLE exists.
+Phase 2: Bluetooth control channel
+
+Step 4: BLE discovery
+
+Mac: advertise a custom service UUID with CoreBluetooth.
+Android: scan for that UUID and display "Mac found: <name>".
+Done when the phone reliably sees the Mac, and the Mac sees nothing it shouldn't.
+
+Step 5: GATT messaging
+
+Create the write and notify characteristics on the Mac.
+Send HELLO both ways and print what arrives.
+Add chunking for messages bigger than the BLE packet size.
+
+Step 6: Offer and accept
+
+Add OFFER, ACCEPT and REJECT with prompts on each side.
+Done when you can offer a file name from either device and the other device accepts or declines.
+Phase 3: Connect the pieces
+
+Step 7: Automated link setup
+
+On accept, the phone starts the hotspot and sends LINK_READY over BLE.
+The Mac receives the credentials, joins via CoreWLAN, and connects to the TCP server.
+Done when "accept" ends with both devices connected and no manual steps.
+
+Step 8: Real file transfer, unencrypted first
+
+Stream a file over TCP in chunks, in both directions.
+Add a progress callback and a size check.
+Test with a small file, then a large one, and compare speed to your iperf3 number.
+
+Step 9: Cleanup
+
+Stop the hotspot, drop the temporary network, rejoin the previous Wi-Fi, and return to idle.
+Test failure cases on purpose: cancel mid-transfer, walk out of range, kill the app. The Mac must always get back online.
+Phase 4: Make it safe
+
+Step 10: Encryption
+
+Exchange keys over BLE with ECDH, derive a session key, and encrypt the stream with AES-GCM.
+Add a file hash check at the end.
+
+Step 11: Verification code
+
+Show a short code derived from the shared key on both screens, and ask the user to confirm it matches.
+Require explicit accept on the receiver before anything switches networks.
+Phase 5: Always-on and usability
+
+Step 12: Background operation
+
+Mac: menu bar app that advertises continuously and launches at login.
+Android: foreground service with low-power scanning, with the notification it requires.
+Measure battery drain over a few hours.
+
+Step 13: Sending UX
+
+Android: register as a share-sheet target so "Share to AirBridge" appears in any app.
+Mac: drag a file onto the menu bar icon, or use a right-click Services entry.
+Both: progress bars, a cancel button, and received files saved to a clear folder.
+
+Step 14: Hardening
+
+Timeouts on every state, retries for BLE drops, and clear error messages.
+Test with the screen off, in low battery mode, and with the Mac asleep and woken.
