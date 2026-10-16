@@ -21,7 +21,7 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
-    private var isHotspotOn = false
+    @Volatile private var isHotspotOn = false
 
     private lateinit var btnToggle: Button
     private lateinit var tvSsid: TextView
@@ -149,6 +149,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopped() {
                     super.onStopped()
                     // Hotspot was stopped by the system or another app
+                    hotspotReservation?.close()
                     runOnUiThread { resetUi() }
                 }
 
@@ -186,6 +187,7 @@ class MainActivity : AppCompatActivity() {
         hotspotReservation = null
         isHotspotOn = false
 
+        btnToggle.isEnabled = true
         btnToggle.text = "Start Hotspot"
         tvSsid.text = "SSID: Stopped"
         tvPassword.text = "Password: Stopped"
@@ -193,6 +195,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetUi() {
+        hotspotReservation?.close()
         hotspotReservation = null
         isHotspotOn = false
         btnToggle.isEnabled = true
