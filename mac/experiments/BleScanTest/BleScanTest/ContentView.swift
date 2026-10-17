@@ -13,7 +13,13 @@ final class PhoneScanner: NSObject, ObservableObject, CBCentralManagerDelegate {
     @Published var stateText = "Bluetooth: starting..."
 
     private var central: CBCentralManager!
-    private var lastLogged: [UUID: Date] = [:]
+    private struct Seen {
+        var name: String
+        var lastLog: Date
+    }
+    // One entry per BLE identifier. A phone can show up under a NEW identifier when it
+    // rotates its Bluetooth address, which looks like a second device.
+    private var seen: [UUID: Seen] = [:]
 
     override init() {
         super.init()
@@ -52,16 +58,34 @@ final class PhoneScanner: NSObject, ObservableObject, CBCentralManagerDelegate {
                         didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any],
                         rssi RSSI: NSNumber) {
-        // The same advertisement arrives many times a second.
-        // Only log it every 2 seconds per device.
+        // The same advertisement arrives many times a second. Log a device once when it is
+        // first seen, again if its name changes, and otherwise only every 10 seconds.
         let now = Date()
-        if let last = lastLogged[peripheral.identifier], now.timeIntervalSince(last) < 2 { return }
-        lastLogged[peripheral.identifier] = now
+        let shortID = String(peripheral.identifier.uuidString.prefix(8))
 
-        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
-            ?? peripheral.name
-            ?? "(no name in advertisement)"
-        addLog("Phone found: \(name)   signal=\(RSSI) dBm")
+        // Prefer the name inside the advertisement. peripheral.name can be an old cached
+        // name that macOS remembered from an earlier time.
+        let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+
+        if var entry = seen[peripheral.identifier] {
+            var nameChanged = false
+            if let advName = advName, advName != entry.name {
+                entry.name = advName
+                nameChanged = true
+            }
+            if nameChanged {
+                addLog("Name updated: \(entry.name)   id=\(shortID)   signal=\(RSSI) dBm")
+                entry.lastLog = now
+            } else if now.timeIntervalSince(entry.lastLog) >= 10 {
+                addLog("Still seeing: \(entry.name)   id=\(shortID)   signal=\(RSSI) dBm")
+                entry.lastLog = now
+            }
+            seen[peripheral.identifier] = entry
+        } else {
+            let name = advName ?? peripheral.name ?? "(no name yet)"
+            seen[peripheral.identifier] = Seen(name: name, lastLog: now)
+            addLog("New phone: \(name)   id=\(shortID)   signal=\(RSSI) dBm")
+        }
     }
 
     // MARK: Controls
@@ -78,6 +102,7 @@ final class PhoneScanner: NSObject, ObservableObject, CBCentralManagerDelegate {
             withServices: [PhoneScanner.serviceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
+        seen.removeAll()
         isScanning = true
         addLog("Scanning for service \(PhoneScanner.serviceUUID.uuidString) ...")
     }
