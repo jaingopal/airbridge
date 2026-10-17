@@ -67,13 +67,31 @@ final class Reassembler {
     }
 }
 
-// MARK: - BLE client (the Mac is the BLE central)
+// MARK: - Models
 
 struct Phone: Identifiable {
     let id: UUID
     var name: String
     var rssi: Int
 }
+
+/// An offer from the phone that is waiting for the user's answer.
+struct IncomingOffer: Identifiable {
+    let id: String          // session_id
+    let peerName: String
+    let fileName: String
+    let fileSize: Int64
+}
+
+/// One file offer waiting for an answer. (After ACCEPT the real transfer takes over in later steps.)
+private struct Session {
+    let id: String
+    let weAreSender: Bool
+    let fileName: String
+    let fileSize: Int64
+}
+
+// MARK: - BLE client (the Mac is the BLE central)
 
 final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
@@ -83,15 +101,21 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     static let notifyUUID  = CBUUID(string: "7A0783EE-0089-4B4D-889A-BBA43330B3E4")  // Control Out (phone notifies here)
 
     // true = force tiny 18-byte chunks (BLE worst case) so chunking is clearly exercised.
-    // Set to false to use the real negotiated size.
-    static let forceSmallChunks = false
+    static let forceSmallChunks = true
+
+    // PROTOCOL.md section 10: the sender gives up after 30 s without an answer.
+    static let offerTimeout: Double = 30
+    // Safety net for the receiver, in case the sender's cancel message never arrives.
+    static let receiverExpiry: Double = 45
 
     @Published var log: [String] = []
     @Published var phones: [Phone] = []
     @Published var stateText = "Bluetooth: starting..."
     @Published var isScanning = false
     @Published var connectedName: String?
-    @Published var ready = false           // connected AND subscribed
+    @Published var ready = false              // connected AND subscribed
+    @Published var peerHello = false          // the phone has introduced itself
+    @Published var incomingOffer: IncomingOffer?   // non-nil = show the Accept/Decline prompt
 
     private var central: CBCentralManager!
     private var peripherals: [UUID: CBPeripheral] = [:]   // keep strong references
@@ -105,6 +129,10 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private var writeQueue: [Data] = []
     private var writing = false
     private var nextMsgId: UInt8 = 0
+
+    private var peerName = "phone"
+    private var session: Session?             // nil = idle (READY)
+    private var timeoutItem: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -120,6 +148,14 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         let new = UUID().uuidString
         UserDefaults.standard.set(new, forKey: "device_id")
         return new
+    }
+
+    private static func newSessionID() -> String {
+        (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+    }
+
+    private func sizeText(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     // MARK: Scanning
@@ -207,6 +243,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         let name = phones.first(where: { $0.id == peripheral.identifier })?.name ?? peripheral.name ?? "phone"
+        peerName = name
         connectedName = name
         addLog("Connected to \(name). Looking for the AirBridge service...")
         peripheral.discoverServices([GattClient.serviceUUID])
@@ -219,6 +256,9 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         addLog("Disconnected\(error.map { ": \($0.localizedDescription)" } ?? "")")
+        if let s = session {
+            addLog("Offer \"\(s.fileName)\" dropped because the phone disconnected")
+        }
         resetConnectionState()
     }
 
@@ -229,8 +269,12 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         writeQueue.removeAll()
         writing = false
         reassembler.reset()
+        cancelTimeout()
+        session = nil
+        incomingOffer = nil       // closes the prompt if it was showing
         connectedName = nil
         ready = false
+        peerHello = false
     }
 
     // MARK: Discovery of service and characteristics
@@ -276,6 +320,67 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         sendHello()
     }
 
+    // MARK: Actions called from the UI
+
+    /// Offer a file to the phone. (No real file yet: name and size only.)
+    func offer(fileName: String, fileSize: Int64 = 734_003_200) {
+        guard ready, peerHello else {
+            addLog("Can't offer: not connected and ready")
+            return
+        }
+        guard session == nil else {
+            addLog("Can't offer: a session is already active")
+            return
+        }
+        let id = GattClient.newSessionID()
+        session = Session(id: id, weAreSender: true, fileName: fileName, fileSize: fileSize)
+        armTimeout(sessionID: id, seconds: GattClient.offerTimeout, weAreSender: true)
+        addLog("TX OFFER to \(peerName): \"\(fileName)\" (\(sizeText(fileSize))). Waiting up to 30 s...")
+        sendJSON(["t": "offer", "session_id": id, "file_name": fileName, "file_size": fileSize])
+    }
+
+    /// The user answered the prompt for an incoming offer.
+    func respond(accept: Bool) {
+        guard let offer = incomingOffer, let s = session, s.id == offer.id, !s.weAreSender else {
+            incomingOffer = nil
+            return
+        }
+        cancelTimeout()
+        session = nil          // later steps continue from here on ACCEPT
+        incomingOffer = nil
+        if accept {
+            sendJSON(["t": "accept", "session_id": s.id])
+            addLog("You ACCEPTED \"\(s.fileName)\". (Link setup comes in the next step.)")
+        } else {
+            sendJSON(["t": "reject", "session_id": s.id, "reason": "declined"])
+            addLog("You DECLINED \"\(s.fileName)\"")
+        }
+    }
+
+    // MARK: Timeouts
+
+    private func armTimeout(sessionID: String, seconds: Double, weAreSender: Bool) {
+        cancelTimeout()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, let s = self.session, s.id == sessionID else { return }
+            self.session = nil
+            if weAreSender {
+                self.addLog("No answer after 30 s. Cancelling the offer.")
+                self.sendJSON(["t": "reject", "session_id": sessionID, "reason": "timeout"])
+            } else {
+                self.incomingOffer = nil
+                self.addLog("The offer expired.")
+            }
+        }
+        timeoutItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func cancelTimeout() {
+        timeoutItem?.cancel()
+        timeoutItem = nil
+    }
+
     // MARK: Sending
 
     func sendHello() {
@@ -283,16 +388,19 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         var fakePub = Data((0..<65).map { UInt8($0) })
         fakePub[0] = 0x04
 
-        let object: [String: Any] = [
+        sendJSON([
             "t": "hello",
             "v": 1,
             "device_id": deviceID,
             "name": Host.current().localizedName ?? "Mac",
             "platform": "macos",
             "pub": fakePub.base64EncodedString()
-        ]
+        ])
+    }
+
+    private func sendJSON(_ object: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: object) else {
-            addLog("Could not build HELLO")
+            addLog("Could not encode message")
             return
         }
         send(data)
@@ -350,14 +458,86 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             addLog("RX bad message (\(data.count) bytes)")
             return
         }
-        if (object["t"] as? String) == "hello" {
-            let name = object["name"] as? String ?? "?"
-            let platform = object["platform"] as? String ?? "?"
-            let id = object["device_id"] as? String ?? "?"
-            let pub = (object["pub"] as? String ?? "").prefix(16)
-            addLog("RX HELLO from \(name) (\(platform)), device_id=\(id), pub=\(pub)..., \(data.count) bytes in \(chunkCount) chunk(s)")
-        } else {
+
+        switch object["t"] as? String {
+        case "hello":  handleHello(object, size: data.count, chunkCount: chunkCount)
+        case "offer":  handleOffer(object)
+        case "accept": handleAccept(object)
+        case "reject": handleReject(object)
+        case "error":  handleError(object)
+        default:
             addLog("RX unknown message: \(String(data: data, encoding: .utf8) ?? "?")")
+        }
+    }
+
+    private func handleHello(_ object: [String: Any], size: Int, chunkCount: Int) {
+        let name = object["name"] as? String ?? "?"
+        let platform = object["platform"] as? String ?? "?"
+        let id = object["device_id"] as? String ?? "?"
+        let pub = (object["pub"] as? String ?? "").prefix(16)
+        peerName = name
+        peerHello = true
+        addLog("RX HELLO from \(name) (\(platform)), device_id=\(id), pub=\(pub)..., \(size) bytes in \(chunkCount) chunk(s)")
+    }
+
+    /// The phone offers us a file.
+    private func handleOffer(_ object: [String: Any]) {
+        let sid = object["session_id"] as? String ?? ""
+        let fileName = String((object["file_name"] as? String ?? "?").prefix(120))
+        let size = (object["file_size"] as? NSNumber)?.int64Value ?? 0
+
+        guard peerHello else {
+            sendJSON(["t": "error", "session_id": sid, "code": "BAD_STATE", "msg": "Send HELLO first"])
+            return
+        }
+        guard session == nil else {
+            addLog("RX OFFER while a session is active, answering BUSY")
+            sendJSON(["t": "error", "session_id": sid, "code": "BUSY", "msg": "A session is already active"])
+            return
+        }
+        session = Session(id: sid, weAreSender: false, fileName: fileName, fileSize: size)
+        armTimeout(sessionID: sid, seconds: GattClient.receiverExpiry, weAreSender: false)
+        addLog("RX OFFER from \(peerName): \"\(fileName)\" (\(sizeText(size)))")
+        incomingOffer = IncomingOffer(id: sid, peerName: peerName, fileName: fileName, fileSize: size)
+    }
+
+    /// The phone accepted the file we offered.
+    private func handleAccept(_ object: [String: Any]) {
+        let sid = object["session_id"] as? String ?? ""
+        guard let s = session, s.weAreSender, s.id == sid else {
+            addLog("Ignoring ACCEPT for an unknown session")
+            return
+        }
+        cancelTimeout()
+        session = nil          // later steps continue from here: link setup, transfer
+        addLog("ACCEPTED by \(peerName): \"\(s.fileName)\". (Link setup comes in the next step.)")
+    }
+
+    /// Either the phone declined our offer, or the phone (as sender) cancelled its own offer.
+    private func handleReject(_ object: [String: Any]) {
+        let sid = object["session_id"] as? String ?? ""
+        let reason = object["reason"] as? String ?? "unknown"
+        guard let s = session, s.id == sid else {
+            addLog("Ignoring REJECT for an unknown session")
+            return
+        }
+        cancelTimeout()
+        session = nil
+        if s.weAreSender {
+            addLog("DECLINED by \(peerName) (reason: \(reason)): \"\(s.fileName)\"")
+        } else {
+            addLog("The sender cancelled the offer (reason: \(reason))")
+            incomingOffer = nil    // closes the prompt
+        }
+    }
+
+    private func handleError(_ object: [String: Any]) {
+        let sid = object["session_id"] as? String ?? ""
+        addLog("RX ERROR \(object["code"] as? String ?? "?"): \(object["msg"] as? String ?? "")")
+        if let s = session, s.id == sid {
+            cancelTimeout()
+            session = nil
+            if !s.weAreSender { incomingOffer = nil }
         }
     }
 }
@@ -366,6 +546,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
 struct ContentView: View {
     @StateObject private var client = GattClient()
+    @State private var fileName = "holiday.mp4"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -387,6 +568,12 @@ struct ContentView: View {
 
             if let name = client.connectedName {
                 Text("Connected to \(name)").bold()
+
+                HStack {
+                    TextField("File name to offer", text: $fileName)
+                    Button("Offer file to phone") { client.offer(fileName: fileName) }
+                        .disabled(!client.peerHello || fileName.isEmpty)
+                }
             }
 
             List(client.phones) { phone in
@@ -415,6 +602,18 @@ struct ContentView: View {
             }
         }
         .padding()
-        .frame(minWidth: 620, minHeight: 520)
+        .frame(minWidth: 640, minHeight: 560)
+        // The Accept / Decline prompt. It appears whenever client.incomingOffer is set and
+        // disappears by itself if the sender cancels or the offer expires.
+        .alert(
+            "Incoming file",
+            isPresented: Binding(get: { client.incomingOffer != nil }, set: { _ in }),
+            presenting: client.incomingOffer
+        ) { _ in
+            Button("Accept") { client.respond(accept: true) }
+            Button("Decline", role: .cancel) { client.respond(accept: false) }
+        } message: { offer in
+            Text("\(offer.peerName) wants to send\n\(offer.fileName) (\(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file)))")
+        }
     }
 }

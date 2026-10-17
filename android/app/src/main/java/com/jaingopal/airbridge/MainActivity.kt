@@ -23,6 +23,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import android.text.format.Formatter
+import android.widget.EditText
+import androidx.appcompat.app.AlertDialog
 
 class MainActivity : AppCompatActivity() {
 
@@ -59,11 +62,42 @@ class MainActivity : AppCompatActivity() {
             }.joinToString("\n")
 
     // for hello sending 
-       private val gattServer by lazy {
-       GattServer(this) { msg -> runOnUiThread { tvLog.append("\n$msg") } }
-   }
    private fun startAll() { gattServer.start { bleAdvertiser.start() } }
    private fun stopAll()  { bleAdvertiser.stop(); gattServer.stop() }
+
+   // for offer accept and reject 
+   private var offerDialog: AlertDialog? = null
+
+    private val gattServer by lazy {
+        GattServer(
+            context = this,
+            onLog = { msg -> runOnUiThread { tvLog.append("\n$msg") } },
+            onIncomingOffer = { sessionId, peerName, fileName, size ->
+                showOfferPrompt(sessionId, peerName, fileName, size)
+            },
+            onOfferCancelled = { dismissOfferPrompt() }
+        )
+    }
+
+    private fun showOfferPrompt(sessionId: String, peerName: String, fileName: String, size: Long) {
+        runOnUiThread {
+            offerDialog?.dismiss()
+            offerDialog = AlertDialog.Builder(this)
+                .setTitle("Incoming file")
+                .setMessage("$peerName wants to send\n$fileName (${Formatter.formatFileSize(this, size)})")
+                .setCancelable(false)
+                .setPositiveButton("Accept") { _, _ -> gattServer.respond(sessionId, true) }
+                .setNegativeButton("Decline") { _, _ -> gattServer.respond(sessionId, false) }
+                .show()
+        }
+    }
+
+    private fun dismissOfferPrompt() {
+        runOnUiThread {
+            offerDialog?.dismiss()
+            offerDialog = null
+        }
+    }
 
     // ─── Wi-Fi state monitor ──────────────────────────────────────────────────
     // PERMISSIONS.md §1.4: Wi-Fi must be ON for Wi-Fi Direct. If the user turns
@@ -191,6 +225,11 @@ class MainActivity : AppCompatActivity() {
             else advPermissionLauncher.launch(advPermissions)
         }
         findViewById<Button>(R.id.btnStopScan).setOnClickListener { stopAll() }
+        findViewById<Button>(R.id.btnOffer).setOnClickListener {
+            val name = findViewById<EditText>(R.id.etFileName).text.toString().ifBlank { "holiday.mp4" }
+            gattServer.offer(name, 734_003_200L)   // fake 700 MB size, no real file yet
+        }
+        
 
     }
 

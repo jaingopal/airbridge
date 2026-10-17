@@ -13,6 +13,8 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -24,15 +26,21 @@ import java.util.UUID
  *  - WRITE characteristic  ("Control In"):  the Mac writes messages here.
  *  - NOTIFY characteristic ("Control Out"): the phone pushes messages to the Mac here.
  *
- * Messages are JSON, split into chunks (PROTOCOL.md section 3.6):
- *   byte 0 = flags (bit0 FIRST, bit1 LAST), byte 1 = msg_id, rest = payload.
+ * Messages are JSON, split into chunks (PROTOCOL.md section 3.6).
  *
- * Flow: Mac connects -> subscribes to NOTIFY -> Mac writes HELLO -> phone replies HELLO.
+ * Flow: Mac connects -> subscribes -> Mac sends HELLO -> phone replies HELLO.
+ * After that EITHER side can send an OFFER; the other side answers ACCEPT or REJECT.
  * State is kept PER CONNECTION, because several Macs could connect.
+ *
+ * @param onIncomingOffer  called when the Mac offers a file: show a prompt, then call respond().
+ * @param onOfferCancelled called when an offer we are showing a prompt for goes away
+ *                         (sender cancelled, timed out, or disconnected): dismiss the prompt.
  */
 class GattServer(
     private val context: Context,
-    private val onLog: (String) -> Unit
+    private val onLog: (String) -> Unit,
+    private val onIncomingOffer: (sessionId: String, peerName: String, fileName: String, fileSize: Long) -> Unit,
+    private val onOfferCancelled: () -> Unit
 ) {
     companion object {
         // Must match PROTOCOL.md and the Mac app exactly.
@@ -41,12 +49,18 @@ class GattServer(
         val NOTIFY_UUID: UUID = UUID.fromString("7A0783EE-0089-4B4D-889A-BBA43330B3E4")  // Control Out
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        // Set to true to force tiny 18-byte chunks (the BLE worst case) so you can
-        // see chunking and reassembly working even when the MTU is large.
-        const val FORCE_SMALL_CHUNKS = false
+        // true = force tiny 18-byte chunks (BLE worst case) so chunking is clearly exercised.
+        const val FORCE_SMALL_CHUNKS = true
 
         const val MAX_MESSAGE = 4096
+
+        // PROTOCOL.md section 10: the sender gives up after 30 s without an answer.
+        const val OFFER_TIMEOUT_MS = 30_000L
+        // Safety net for the receiver, in case the sender's cancel message never arrives.
+        const val RECEIVER_EXPIRY_MS = 45_000L
     }
+
+    private val handler = Handler(Looper.getMainLooper())
 
     // ---------------------------------------------------------------- per-connection state
 
@@ -87,13 +101,26 @@ class GattServer(
         private fun reset() { buf.reset(); msgId = -1; chunks = 0 }
     }
 
+    /** One file offer that is waiting for an answer. (After ACCEPT the real transfer will take over later.) */
+    private class Session(
+        val id: String,
+        val weAreSender: Boolean,
+        val fileName: String,
+        val fileSize: Long
+    )
+
     private class Conn(val device: BluetoothDevice) {
         var mtu = 23                      // BLE default until the Mac negotiates more
         var subscribed = false            // has the Mac turned on notifications?
+        var gotHello = false              // has the Mac introduced itself?
+        var peerName = "Mac"
         val reassembler = Reassembler()
         val queue = ArrayDeque<ByteArray>()   // chunks waiting to be notified
         var sending = false
         var nextMsgId = 0
+
+        var session: Session? = null      // null = idle (READY)
+        var timeout: Runnable? = null
     }
 
     private val conns = HashMap<String, Conn>()   // key = device address
@@ -153,6 +180,7 @@ class GattServer(
 
     @SuppressLint("MissingPermission")
     fun stop() {
+        handler.removeCallbacksAndMessages(null)
         try { server?.close() } catch (_: Exception) {}
         server = null
         notifyChar = null
@@ -176,8 +204,17 @@ class GattServer(
                     onLog("Mac connected: ${device.address}")
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    synchronized(conns) { conns.remove(device.address) }
+                    val gone = synchronized(conns) { conns.remove(device.address) }
                     onLog("Mac disconnected: ${device.address}")
+                    if (gone != null) {
+                        synchronized(gone) {
+                            val s = gone.session
+                            cancelTimeout(gone)
+                            gone.session = null
+                            if (s != null && !s.weAreSender) onOfferCancelled()   // close the prompt
+                            if (s != null) onLog("Offer \"${s.fileName}\" dropped because the Mac disconnected")
+                        }
+                    }
                 }
             }
         }
@@ -230,23 +267,200 @@ class GattServer(
         val (bytes, chunkCount) = conn.reassembler.feed(chunk) ?: return
 
         val text = String(bytes, Charsets.UTF_8)
-        try {
-            val json = JSONObject(text)
-            when (json.optString("t")) {
-                "hello" -> {
-                    val pub = json.optString("pub")
-                    onLog(
-                        "RX HELLO from ${json.optString("name")} (${json.optString("platform")}), " +
-                            "device_id=${json.optString("device_id")}, pub=${pub.take(16)}..., " +
-                            "${bytes.size} bytes in $chunkCount chunk(s)"
-                    )
-                    sendHello(conn)       // the Mac spoke first, so we answer
-                }
-                else -> onLog("RX unknown message: $text")
-            }
+        val json = try {
+            JSONObject(text)
         } catch (e: Exception) {
             onLog("RX bad message (${bytes.size} bytes): ${e.message}")
+            return
         }
+
+        when (json.optString("t")) {
+            "hello" -> onHello(conn, json, bytes.size, chunkCount)
+            "offer" -> onOffer(conn, json)
+            "accept" -> onAccept(conn, json)
+            "reject" -> onReject(conn, json)
+            "error" -> onError(conn, json)
+            else -> onLog("RX unknown message: $text")
+        }
+    }
+
+    private fun onHello(conn: Conn, json: JSONObject, size: Int, chunkCount: Int) {
+        conn.peerName = json.optString("name", "Mac")
+        conn.gotHello = true
+        onLog(
+            "RX HELLO from ${conn.peerName} (${json.optString("platform")}), " +
+                "device_id=${json.optString("device_id")}, pub=${json.optString("pub").take(16)}..., " +
+                "$size bytes in $chunkCount chunk(s)"
+        )
+        sendHello(conn)       // the Mac spoke first, so we answer
+    }
+
+    /** The Mac offers us a file. */
+    private fun onOffer(conn: Conn, json: JSONObject) {
+        val sid = json.optString("session_id")
+        val fileName = json.optString("file_name", "?").take(120)
+        val size = json.optLong("file_size", 0)
+
+        synchronized(conn) {
+            if (!conn.gotHello) {
+                sendError(conn, sid, "BAD_STATE", "Send HELLO first")
+                return
+            }
+            if (conn.session != null) {
+                onLog("RX OFFER while a session is active, answering BUSY")
+                sendError(conn, sid, "BUSY", "A session is already active")
+                return
+            }
+            conn.session = Session(sid, false, fileName, size)
+            armTimeout(conn, sid, RECEIVER_EXPIRY_MS, weAreSender = false)
+        }
+        onLog("RX OFFER from ${conn.peerName}: \"$fileName\" ($size bytes)")
+        onIncomingOffer(sid, conn.peerName, fileName, size)
+    }
+
+    /** The Mac accepted the file we offered. */
+    private fun onAccept(conn: Conn, json: JSONObject) {
+        val sid = json.optString("session_id")
+        synchronized(conn) {
+            val s = conn.session
+            if (s == null || !s.weAreSender || s.id != sid) {
+                onLog("Ignoring ACCEPT for an unknown session")
+                return
+            }
+            cancelTimeout(conn)
+            conn.session = null   // later steps continue from here: link setup, transfer
+            onLog("ACCEPTED by ${conn.peerName}: \"${s.fileName}\". (Link setup comes in the next step.)")
+        }
+    }
+
+    /** Either the Mac declined our offer, or the Mac (as sender) cancelled its own offer. */
+    private fun onReject(conn: Conn, json: JSONObject) {
+        val sid = json.optString("session_id")
+        val reason = json.optString("reason", "unknown")
+        synchronized(conn) {
+            val s = conn.session
+            if (s == null || s.id != sid) {
+                onLog("Ignoring REJECT for an unknown session")
+                return
+            }
+            cancelTimeout(conn)
+            conn.session = null
+            if (s.weAreSender) {
+                onLog("DECLINED by ${conn.peerName} (reason: $reason): \"${s.fileName}\"")
+            } else {
+                onLog("The sender cancelled the offer (reason: $reason)")
+                onOfferCancelled()    // close the prompt
+            }
+        }
+    }
+
+    private fun onError(conn: Conn, json: JSONObject) {
+        val sid = json.optString("session_id")
+        onLog("RX ERROR ${json.optString("code")}: ${json.optString("msg")}")
+        synchronized(conn) {
+            val s = conn.session
+            if (s != null && s.id == sid) {
+                cancelTimeout(conn)
+                conn.session = null
+                if (!s.weAreSender) onOfferCancelled()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- actions called from the UI
+
+    /** Offer a file to the first Mac that is connected and ready. (No real file yet: name and size only.) */
+    fun offer(fileName: String, fileSize: Long) {
+        val conn = synchronized(conns) { conns.values.firstOrNull { it.subscribed && it.gotHello } }
+        if (conn == null) {
+            onLog("Can't offer: no Mac is connected and ready")
+            return
+        }
+        synchronized(conn) {
+            if (conn.session != null) {
+                onLog("Can't offer: a session is already active")
+                return
+            }
+            val id = newSessionId()
+            conn.session = Session(id, true, fileName, fileSize)
+            armTimeout(conn, id, OFFER_TIMEOUT_MS, weAreSender = true)
+            onLog("TX OFFER to ${conn.peerName}: \"$fileName\" ($fileSize bytes). Waiting up to 30 s...")
+            sendJson(
+                conn,
+                JSONObject()
+                    .put("t", "offer")
+                    .put("session_id", id)
+                    .put("file_name", fileName)
+                    .put("file_size", fileSize)
+            )
+        }
+    }
+
+    /** The user answered the prompt for an incoming offer. */
+    fun respond(sessionId: String, accept: Boolean) {
+        val conn = synchronized(conns) { conns.values.firstOrNull { it.session?.id == sessionId } }
+        if (conn == null) {
+            onLog("That offer is no longer active")
+            return
+        }
+        synchronized(conn) {
+            val s = conn.session
+            if (s == null || s.id != sessionId || s.weAreSender) {
+                onLog("That offer is no longer active")
+                return
+            }
+            cancelTimeout(conn)
+            conn.session = null   // later steps continue from here on ACCEPT
+            if (accept) {
+                sendJson(conn, JSONObject().put("t", "accept").put("session_id", sessionId))
+                onLog("You ACCEPTED \"${s.fileName}\". (Link setup comes in the next step.)")
+            } else {
+                sendJson(
+                    conn,
+                    JSONObject().put("t", "reject").put("session_id", sessionId).put("reason", "declined")
+                )
+                onLog("You DECLINED \"${s.fileName}\"")
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- timeouts
+
+    /** Call with the connection lock held. */
+    private fun armTimeout(conn: Conn, sessionId: String, millis: Long, weAreSender: Boolean) {
+        cancelTimeout(conn)
+        val r = Runnable {
+            synchronized(conn) {
+                val s = conn.session
+                if (s != null && s.id == sessionId) {
+                    conn.session = null
+                    conn.timeout = null
+                    if (weAreSender) {
+                        onLog("No answer after 30 s. Cancelling the offer.")
+                        sendJson(
+                            conn,
+                            JSONObject().put("t", "reject").put("session_id", sessionId).put("reason", "timeout")
+                        )
+                    } else {
+                        onLog("The offer expired.")
+                        onOfferCancelled()
+                    }
+                }
+            }
+        }
+        conn.timeout = r
+        handler.postDelayed(r, millis)
+    }
+
+    private fun cancelTimeout(conn: Conn) {
+        conn.timeout?.let { handler.removeCallbacks(it) }
+        conn.timeout = null
+    }
+
+    private fun newSessionId(): String {
+        val bytes = ByteArray(16)
+        java.security.SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }   // 32 lowercase hex characters
     }
 
     // ---------------------------------------------------------------- sending
@@ -264,14 +478,26 @@ class GattServer(
             ByteArray(65) { (if (it == 0) 4 else it).toByte() },
             Base64.NO_WRAP
         )
-        val json = JSONObject().apply {
-            put("t", "hello")
-            put("v", 1)
-            put("device_id", deviceId())
-            put("name", Build.MODEL)
-            put("platform", "android")
-            put("pub", fakePub)
-        }
+        sendJson(
+            conn,
+            JSONObject()
+                .put("t", "hello")
+                .put("v", 1)
+                .put("device_id", deviceId())
+                .put("name", Build.MODEL)
+                .put("platform", "android")
+                .put("pub", fakePub)
+        )
+    }
+
+    private fun sendError(conn: Conn, sessionId: String, code: String, msg: String) {
+        sendJson(
+            conn,
+            JSONObject().put("t", "error").put("session_id", sessionId).put("code", code).put("msg", msg)
+        )
+    }
+
+    private fun sendJson(conn: Conn, json: JSONObject) {
         sendMessage(conn, json.toString().toByteArray(Charsets.UTF_8))
     }
 
@@ -300,11 +526,10 @@ class GattServer(
         }
         // Payload per chunk = (MTU - 3 byte ATT header) - 2 byte AirBridge header.
         val maxPayload = if (FORCE_SMALL_CHUNKS) 18 else minOf(conn.mtu - 3, 512) - 2
-        val chunks = makeChunks(message, conn.nextMsgId, maxPayload)
-        conn.nextMsgId = (conn.nextMsgId + 1) and 0xFF
-        onLog("TX ${message.size} bytes in ${chunks.size} chunk(s) (mtu ${conn.mtu}, payload $maxPayload/chunk)")
-
         synchronized(conn) {
+            val chunks = makeChunks(message, conn.nextMsgId, maxPayload)
+            conn.nextMsgId = (conn.nextMsgId + 1) and 0xFF
+            onLog("TX ${message.size} bytes in ${chunks.size} chunk(s) (mtu ${conn.mtu}, payload $maxPayload/chunk)")
             chunks.forEach { conn.queue.addLast(it) }
             if (!conn.sending) pump(conn)
         }
