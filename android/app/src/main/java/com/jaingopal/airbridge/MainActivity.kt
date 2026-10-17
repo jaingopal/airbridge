@@ -179,6 +179,12 @@ class MainActivity : AppCompatActivity() {
             tvLog.append("\nIPs:\n${localIps()}")
         }
 
+        findViewById<Button>(R.id.btnScan).setOnClickListener {
+            if (hasAdvPermissions()) bleAdvertiser.start()
+            else advPermissionLauncher.launch(advPermissions)
+        }
+        findViewById<Button>(R.id.btnStopScan).setOnClickListener { bleAdvertiser.stop() }
+
     }
 
     override fun onDestroy() {
@@ -189,8 +195,31 @@ class MainActivity : AppCompatActivity() {
             p2pChannel?.close()
             p2pChannel = null
         }
+        bleAdvertiser.stop()
         super.onDestroy()
     }
+
+    //for ble advertising 
+    private val bleAdvertiser by lazy {
+    BleAdvertiser(this) { msg -> runOnUiThread { tvLog.append("\n$msg") } }
+}
+
+private val advPermissions: Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+        arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
+    else
+        emptyArray()
+
+private fun hasAdvPermissions() = advPermissions.all {
+    ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+}
+
+private val advPermissionLauncher = registerForActivityResult(
+    ActivityResultContracts.RequestMultiplePermissions()
+) { results ->
+    if (results.values.all { it }) bleAdvertiser.start()
+    else tvLog.append("\nBluetooth permission denied")
+}
 
     // ─── Start / stop dispatch ────────────────────────────────────────────────
 
