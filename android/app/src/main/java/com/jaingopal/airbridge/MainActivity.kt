@@ -2,14 +2,20 @@ package com.jaingopal.airbridge
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiManager
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
@@ -20,13 +26,53 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val P2P_SSID = "DIRECT-Airbridge"  // must start with "DIRECT-"
+        private const val P2P_PASS = "12345678"           // min 8 characters
+    }
+
+    // LocalOnlyHotspot (Android 8–9, API 26–28)
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+
+    // Wi-Fi Direct (Android 10+, API 29+)
+    private var p2pManager: WifiP2pManager? = null
+    private var p2pChannel: WifiP2pManager.Channel? = null
+
     @Volatile private var isHotspotOn = false
 
     private lateinit var btnToggle: Button
     private lateinit var tvSsid: TextView
     private lateinit var tvPassword: TextView
     private lateinit var tvBand: TextView
+
+    // ─── Wi-Fi state monitor ──────────────────────────────────────────────────
+    // PERMISSIONS.md §1.4: Wi-Fi must be ON for Wi-Fi Direct. If the user turns
+    // it off while the P2P group is running, the group dies silently on some
+    // devices. Force-stop the hotspot and inform the user.
+    private val wifiStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != WifiManager.WIFI_STATE_CHANGED_ACTION) return
+            val state = intent.getIntExtra(
+                WifiManager.EXTRA_WIFI_STATE,
+                WifiManager.WIFI_STATE_UNKNOWN
+            )
+            if (state == WifiManager.WIFI_STATE_DISABLED && isHotspotOn &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && p2pManager != null
+            ) {
+                // Wi-Fi turned off while P2P group was active.
+                // The P2P stack is already gone — removeGroup() will fail, so
+                // skip it and directly reset local state instead.
+                runOnUiThread {
+                    teardownP2pState()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Wi-Fi was turned off — hotspot stopped.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
 
     private fun bandName(value: Int): String = when (value) {
         SoftApConfiguration.BAND_2GHZ -> "2.4 GHz"
@@ -55,6 +101,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ─── Preflight helpers (PERMISSIONS.md §4) ────────────────────────────────
+
+    private fun isWifiEnabled(): Boolean =
+        (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled
+
+    /** Opens the Wi-Fi quick-settings panel. API 29+ only (can't silently enable Wi-Fi). */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun openWifiSettings() {
+        startActivity(Intent(Settings.Panel.ACTION_WIFI))
+    }
+
+    // ─── Lifecycle ────────────────────────────────────────────────────────────
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -67,6 +126,12 @@ class MainActivity : AppCompatActivity() {
         if (!hasPermission()) {
             requestPermissionLauncher.launch(requiredPermission)
         }
+
+        // Register Wi-Fi state monitor
+        registerReceiver(
+            wifiStateReceiver,
+            IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION)
+        )
 
         btnToggle.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -85,6 +150,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onDestroy() {
+        unregisterReceiver(wifiStateReceiver)
+        hotspotReservation?.close()
+        hotspotReservation = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            p2pChannel?.close()
+            p2pChannel = null
+        }
+        super.onDestroy()
+    }
+
+    // ─── Start / stop dispatch ────────────────────────────────────────────────
+
     @RequiresApi(Build.VERSION_CODES.O)
     @SuppressLint("MissingPermission")
     private fun startHotspot() {
@@ -93,11 +171,45 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-
         btnToggle.isEnabled = false
         btnToggle.text = "Starting..."
 
+        // Android 10+ (API 29+): Wi-Fi Direct → forces 5 GHz
+        // Android 8–9 (API 26–28): LocalOnlyHotspot → system picks band
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // PERMISSIONS.md §1.4: Wi-Fi must be on for Wi-Fi Direct.
+            // API 29+ cannot silently enable Wi-Fi → send user to settings panel.
+            if (!isWifiEnabled()) {
+                btnToggle.isEnabled = true
+                btnToggle.text = "Start Hotspot"
+                Toast.makeText(
+                    this,
+                    "Turn on Wi-Fi. You don't need to connect to a network.",
+                    Toast.LENGTH_LONG
+                ).show()
+                openWifiSettings()
+                return
+            }
+            startP2pHotspot()
+        } else {
+            startLocalOnlyHotspot()
+        }
+    }
+
+    private fun stopHotspot() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && p2pManager != null) {
+            stopP2pHotspot()
+        } else {
+            stopLocalOnlyHotspot()
+        }
+    }
+
+    // ─── LocalOnlyHotspot path (Android 8–9, API 26–28) ─────────────────────
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    @SuppressLint("MissingPermission")
+    private fun startLocalOnlyHotspot() {
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         try {
             wifiManager.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
 
@@ -145,11 +257,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-
                 override fun onStopped() {
                     super.onStopped()
                     // Hotspot was stopped by the system or another app
                     hotspotReservation?.close()
+                    hotspotReservation = null
                     runOnUiThread { resetUi() }
                 }
 
@@ -158,7 +270,8 @@ class MainActivity : AppCompatActivity() {
                     val message = when (reason) {
                         ERROR_NO_CHANNEL -> "No channel available"
                         ERROR_GENERIC -> "Generic error"
-                        ERROR_INCOMPATIBLE_MODE -> "Turn off normal hotspot/tethering and try again"
+                        // PERMISSIONS.md §5: "Turn off your phone's hotspot and try again."
+                        ERROR_INCOMPATIBLE_MODE -> "Turn off your phone's hotspot/tethering and try again"
                         ERROR_TETHERING_DISALLOWED -> "Tethering disallowed by device or policy"
                         else -> "Unknown error"
                     }
@@ -182,7 +295,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun stopHotspot() {
+    private fun stopLocalOnlyHotspot() {
         hotspotReservation?.close()
         hotspotReservation = null
         isHotspotOn = false
@@ -194,6 +307,134 @@ class MainActivity : AppCompatActivity() {
         tvBand.text = "Band: Stopped"
     }
 
+    // ─── Wi-Fi Direct path (Android 10+, API 29+) ────────────────────────────
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    @SuppressLint("MissingPermission")
+    private fun startP2pHotspot() {
+        val manager = getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
+        val channel = manager.initialize(this, mainLooper, null)
+        p2pManager = manager
+        p2pChannel = channel
+
+        val config = WifiP2pConfig.Builder()
+            .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+            .setNetworkName(P2P_SSID)
+            .setPassphrase(P2P_PASS)
+            .build()
+
+        manager.createGroup(channel, config, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                isHotspotOn = true
+                runOnUiThread {
+                    btnToggle.isEnabled = true
+                    btnToggle.text = "Stop Hotspot"
+                    tvSsid.text = "SSID: $P2P_SSID"
+                    tvPassword.text = "Password: $P2P_PASS"
+                    tvBand.text = "Band: 5 GHz (Wi-Fi Direct)"
+                }
+            }
+
+            override fun onFailure(reason: Int) {
+                when (reason) {
+                    // PERMISSIONS.md §5: "This phone doesn't support the fast link.
+                    // Using the standard link." → fall back to LocalOnlyHotspot.
+                    WifiP2pManager.P2P_UNSUPPORTED -> {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "This phone doesn't support Wi-Fi Direct. Using standard link.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            startLocalOnlyHotspot()
+                        }
+                    }
+
+                    // PERMISSIONS.md §5: "Wi-Fi Direct is busy. Retry in a moment."
+                    // Call removeGroup first to clear any stale state.
+                    WifiP2pManager.BUSY -> {
+                        manager.removeGroup(channel, null)
+                        runOnUiThread {
+                            resetUi()
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Wi-Fi Direct is busy. Tap again to retry.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+
+                    else -> {
+                        val msg = when (reason) {
+                            WifiP2pManager.ERROR -> "Generic error"
+                            else -> "Unknown error ($reason)"
+                        }
+                        runOnUiThread {
+                            resetUi()
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Wi-Fi Direct failed: $msg",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun stopP2pHotspot() {
+        val manager = p2pManager ?: return
+        val channel = p2pChannel ?: return
+
+        manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                p2pManager = null
+                p2pChannel?.close()
+                p2pChannel = null
+                isHotspotOn = false
+                runOnUiThread {
+                    btnToggle.isEnabled = true
+                    btnToggle.text = "Start Hotspot"
+                    tvSsid.text = "SSID: Stopped"
+                    tvPassword.text = "Password: Stopped"
+                    tvBand.text = "Band: Stopped"
+                }
+            }
+
+            override fun onFailure(reason: Int) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Failed to stop Wi-Fi Direct group",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        })
+    }
+
+    /**
+     * Cleans up P2P state WITHOUT calling removeGroup().
+     * Use this when the Wi-Fi stack is already gone (e.g. Wi-Fi turned off)
+     * so that removeGroup() doesn't fail and produce a spurious error toast.
+     */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun teardownP2pState() {
+        p2pManager = null
+        p2pChannel?.close()
+        p2pChannel = null
+        isHotspotOn = false
+        btnToggle.isEnabled = true
+        btnToggle.text = "Start Hotspot"
+        tvSsid.text = "SSID: Stopped"
+        tvPassword.text = "Password: Stopped"
+        tvBand.text = "Band: Stopped"
+    }
+
+    // ─── Common helpers ───────────────────────────────────────────────────────
+
     private fun resetUi() {
         hotspotReservation?.close()
         hotspotReservation = null
@@ -203,11 +444,5 @@ class MainActivity : AppCompatActivity() {
         tvSsid.text = "SSID: Not Started"
         tvPassword.text = "Password: Not Started"
         tvBand.text = "Band: Not Started"
-    }
-
-    override fun onDestroy() {
-        hotspotReservation?.close()
-        hotspotReservation = null
-        super.onDestroy()
     }
 }
