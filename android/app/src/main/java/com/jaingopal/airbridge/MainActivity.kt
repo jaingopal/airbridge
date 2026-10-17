@@ -229,8 +229,6 @@ class MainActivity : AppCompatActivity() {
             val name = findViewById<EditText>(R.id.etFileName).text.toString().ifBlank { "holiday.mp4" }
             gattServer.offer(name, 734_003_200L)   // fake 700 MB size, no real file yet
         }
-        
-
     }
 
     override fun onDestroy() {
@@ -247,25 +245,25 @@ class MainActivity : AppCompatActivity() {
 
     //for ble advertising 
     private val bleAdvertiser by lazy {
-    BleAdvertiser(this) { msg -> runOnUiThread { tvLog.append("\n$msg") } }
-}
+        BleAdvertiser(this) { msg -> runOnUiThread { tvLog.append("\n$msg") } }
+    }
 
-private val advPermissions: Array<String> =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-        arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
-    else
-        emptyArray()
+    private val advPermissions: Array<String> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
+        else
+            emptyArray()
 
-private fun hasAdvPermissions() = advPermissions.all {
-    ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-}
+    private fun hasAdvPermissions() = advPermissions.all {
+        ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+    }
 
-private val advPermissionLauncher = registerForActivityResult(
-    ActivityResultContracts.RequestMultiplePermissions()
-) { results ->
-    if (results.values.all { it }) startAll()
-    else tvLog.append("\nBluetooth permission denied")
-}
+    private val advPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results.values.all { it }) startAll()
+        else tvLog.append("\nBluetooth permission denied")
+    }
 
     // ─── Start / stop dispatch ────────────────────────────────────────────────
 

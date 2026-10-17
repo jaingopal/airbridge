@@ -318,6 +318,33 @@ class GattServer(
         onIncomingOffer(sid, conn.peerName, fileName, size)
     }
 
+    fun send_hotspot_info(info: Hotspot.Info) {
+        // 1. Find the connected Mac
+        val conn = synchronized(conns) { conns.values.firstOrNull { it.subscribed && it.gotHello } }
+        if (conn == null) {
+            onLog("Can't send hotspot info: no Mac is connected and ready")
+            return
+        }
+
+        synchronized(conn) {
+            onLog("TX HOTSPOT INFO to ${conn.peerName}. SSID: ${info.ssid}, IP: ${info.host}")
+            
+            // 2. Pack the Wi-Fi Direct SoftAP credentials into JSON
+            val json = JSONObject().apply {
+                put("t", "hotspot")          // Tells the Mac: "Here are the network credentials"
+                put("ssid", info.ssid)       // The Android SoftAP network name
+                put("password", info.password) // The network password
+                put("host", info.host)       // The Android device's IP address (usually 192.168.49.1)
+                put("band", info.band)       // 2.4GHz or 5GHz info (if needed by your Mac app)
+            }
+
+            onLog("ssid is ${info.ssid} and password is ${info.password}")
+            
+            // 3. Send the chunks over BLE
+            sendJson(conn, json)
+        }
+    }
+
     /** The Mac accepted the file we offered. */
     private fun onAccept(conn: Conn, json: JSONObject) {
         val sid = json.optString("session_id")
@@ -329,7 +356,21 @@ class GattServer(
             }
             cancelTimeout(conn)
             conn.session = null   // later steps continue from here: link setup, transfer
-            onLog("ACCEPTED by ${conn.peerName}: \"${s.fileName}\". (Link setup comes in the next step.)")
+            onLog("ACCEPTED by ${conn.peerName}: \"${s.fileName}\". (Link setup comes in the next step.)")  
+            val hotspot = Hotspot(context)
+
+            hotspot.start { result ->
+                result.onSuccess { info ->
+                    send_hotspot_info(info)
+                }
+                result.onFailure { e ->
+                    val problem = (e as? Hotspot.HotspotException)?.problem
+                    onLog("Hotspot failed: $problem")
+                    // WIFI_OFF, PERMISSION_MISSING, TETHERING_ACTIVE, BUSY, UNSUPPORTED, TIMEOUT, FAILED
+                }
+            }
+
+            // hotspot.stop()
         }
     }
 
@@ -414,6 +455,18 @@ class GattServer(
             if (accept) {
                 sendJson(conn, JSONObject().put("t", "accept").put("session_id", sessionId))
                 onLog("You ACCEPTED \"${s.fileName}\". (Link setup comes in the next step.)")
+                val hotspot = Hotspot(context)
+
+                hotspot.start { result ->
+                    result.onSuccess { info ->
+                        send_hotspot_info(info)
+                    }
+                    result.onFailure { e ->
+                        val problem = (e as? Hotspot.HotspotException)?.problem
+                        onLog("Hotspot failed: $problem")
+                        // WIFI_OFF, PERMISSION_MISSING, TETHERING_ACTIVE, BUSY, UNSUPPORTED, TIMEOUT, FAILED
+                    }
+                }
             } else {
                 sendJson(
                     conn,
