@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import Network
 import CoreWLAN
 import CoreLocation
 
@@ -72,6 +73,59 @@ final class WiFiTester: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
     }
 
+    // MARK: TCP test (connect to the phone, send text, print the reply)
+
+    private var connection: NWConnection?
+
+    func sendTCP(host: String, port: UInt16, message: String) {
+        connection?.cancel()
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        connection = conn
+        addLog("TCP: connecting to \(host):\(port)...")
+
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
+            switch state {
+            case .ready:
+                self.addLog("TCP: connected, sending \(message.utf8.count) bytes")
+                conn.send(content: message.data(using: .utf8), completion: .contentProcessed { error in
+                    if let error = error {
+                        self.addLog("TCP: send failed: \(error)")
+                        conn.cancel()
+                        return
+                    }
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
+                        if let data = data, let reply = String(data: data, encoding: .utf8) {
+                            self.addLog("TCP: reply: \(reply)")
+                        } else if let error = error {
+                            self.addLog("TCP: receive failed: \(error)")
+                        }
+                        conn.cancel()
+                    }
+                })
+            case .waiting(let error):
+                self.addLog("TCP: waiting (\(error)). Check the IP, and the Local Network permission.")
+            case .failed(let error):
+                self.addLog("TCP: failed: \(error)")
+                conn.cancel()
+            case .cancelled:
+                self.addLog("TCP: closed")
+            default:
+                break
+            }
+        }
+        conn.start(queue: .global())
+
+        // Give up after 10 seconds if nothing happened.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self] in
+            if conn.state != .cancelled, self?.connection === conn, conn.state != .ready {
+                self?.addLog("TCP: timed out")
+                conn.cancel()
+            }
+        }
+    }
+
     // MARK: Restore
 
     func restore() {
@@ -112,6 +166,9 @@ struct ContentView: View {
     @StateObject private var tester = WiFiTester()
     @State private var ssid = ""
     @State private var password = ""
+    @State private var phoneIP = ""
+    @State private var message = "hello from mac"
+    private let tcpPort: UInt16 = 47800   // must match the Android test server
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -128,6 +185,16 @@ struct ContentView: View {
                 Button("3. Restore previous Wi-Fi") { tester.restore() }
                     .disabled(tester.busy)
             }
+
+            Divider()
+
+            Text("TCP test").font(.headline)
+            TextField("Phone IP (the Wi-Fi gateway address)", text: $phoneIP)
+            TextField("Message", text: $message)
+            Button("4. Send over TCP (port \(String(tcpPort)))") {
+                tester.sendTCP(host: phoneIP, port: tcpPort, message: message)
+            }
+            .disabled(phoneIP.isEmpty)
 
             Divider()
 

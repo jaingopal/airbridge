@@ -36,4 +36,18 @@
         android:textSize="16sp"
         android:textStyle="bold" />
 
+    <Button
+    android:id="@+id/btnStartServer"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:text="Start TCP server" />
+
+    <TextView
+       android:id="@+id/tvLog"
+       android:layout_width="match_parent"
+       android:layout_height="wrap_content"
+       android:text="Log:" />
+
+    
+
 </LinearLayout>

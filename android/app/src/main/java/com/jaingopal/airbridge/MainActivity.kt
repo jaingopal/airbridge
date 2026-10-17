@@ -45,6 +45,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvPassword: TextView
     private lateinit var tvBand: TextView
 
+    // for tcp server 
+    private lateinit var tvLog: TextView
+    private val tcpServer = TcpTestServer { msg ->
+        runOnUiThread { tvLog.append("\n$msg") }
+    }
+    private fun localIps(): String =
+        java.net.NetworkInterface.getNetworkInterfaces().toList()
+            .flatMap { ni ->
+                ni.inetAddresses.toList()
+                    .filter { !it.isLoopbackAddress && it is java.net.Inet4Address }
+                    .map { "${ni.name}: ${it.hostAddress}" }
+            }.joinToString("\n")
+
     // ─── Wi-Fi state monitor ──────────────────────────────────────────────────
     // PERMISSIONS.md §1.4: Wi-Fi must be ON for Wi-Fi Direct. If the user turns
     // it off while the P2P group is running, the group dies silently on some
@@ -132,6 +145,7 @@ class MainActivity : AppCompatActivity() {
         tvSsid = findViewById(R.id.tvSsid)
         tvPassword = findViewById(R.id.tvPassword)
         tvBand = findViewById(R.id.tvBand)
+        tvLog = findViewById(R.id.tvLog)
 
         if (!hasPermission()) {
             requestPermissionLauncher.launch(requiredPermission)
@@ -158,6 +172,13 @@ class MainActivity : AppCompatActivity() {
                 ).show()
             }
         }
+
+        findViewById<Button>(R.id.btnStartServer).setOnClickListener {
+            tvLog.append("\nStart pressed")
+            tcpServer.start(47800)
+            tvLog.append("\nIPs:\n${localIps()}")
+        }
+
     }
 
     override fun onDestroy() {
