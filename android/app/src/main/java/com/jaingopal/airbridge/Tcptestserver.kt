@@ -3,10 +3,6 @@ package com.jaingopal.airbridge
 import java.net.ServerSocket
 import java.net.Socket
 
-/**
- * Test-only TCP server. Accepts one connection at a time, reads one message,
- * logs it, and replies "OK: got N bytes".
- */
 class TcpTestServer(private val onLog: (String) -> Unit) {
 
     @Volatile private var running = false
