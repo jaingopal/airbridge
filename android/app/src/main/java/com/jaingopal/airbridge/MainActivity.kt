@@ -82,6 +82,16 @@ class MainActivity : AppCompatActivity() {
         else -> "Mixed ($value)"
     }
 
+    /** Converts a Wi-Fi channel frequency in MHz to a human-readable band name. */
+    private fun frequencyToBandName(freqMhz: Int): String = when {
+        freqMhz in 2400..2499 -> "2.4 GHz"
+        freqMhz in 4900..5899 -> "5 GHz"
+        freqMhz in 5900..7125 -> "6 GHz"
+        freqMhz > 45000       -> "60 GHz"
+        freqMhz > 0           -> "$freqMhz MHz"
+        else                  -> "Unknown"
+    }
+
     // Android 13+ needs NEARBY_WIFI_DEVICES, older versions need fine location
     private val requiredPermission: String =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
@@ -326,12 +336,21 @@ class MainActivity : AppCompatActivity() {
         manager.createGroup(channel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 isHotspotOn = true
-                runOnUiThread {
-                    btnToggle.isEnabled = true
-                    btnToggle.text = "Stop Hotspot"
-                    tvSsid.text = "SSID: $P2P_SSID"
-                    tvPassword.text = "Password: $P2P_PASS"
-                    tvBand.text = "Band: 5 GHz (Wi-Fi Direct)"
+                // Read the actual band granted by the hardware — we requested 5 GHz
+                // but the system may have picked differently.
+                manager.requestGroupInfo(channel) { group ->
+                    val freqMhz = group?.frequency ?: 0
+                    val band = if (freqMhz > 0)
+                        "${frequencyToBandName(freqMhz)} (Wi-Fi Direct)"
+                    else
+                        "Wi-Fi Direct"
+                    runOnUiThread {
+                        btnToggle.isEnabled = true
+                        btnToggle.text = "Stop Hotspot"
+                        tvSsid.text = "SSID: $P2P_SSID"
+                        tvPassword.text = "Password: $P2P_PASS"
+                        tvBand.text = "Band: $band"
+                    }
                 }
             }
 
