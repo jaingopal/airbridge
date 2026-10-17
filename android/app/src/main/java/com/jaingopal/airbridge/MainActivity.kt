@@ -58,6 +58,13 @@ class MainActivity : AppCompatActivity() {
                     .map { "${ni.name}: ${it.hostAddress}" }
             }.joinToString("\n")
 
+    // for hello sending 
+       private val gattServer by lazy {
+       GattServer(this) { msg -> runOnUiThread { tvLog.append("\n$msg") } }
+   }
+   private fun startAll() { gattServer.start { bleAdvertiser.start() } }
+   private fun stopAll()  { bleAdvertiser.stop(); gattServer.stop() }
+
     // ─── Wi-Fi state monitor ──────────────────────────────────────────────────
     // PERMISSIONS.md §1.4: Wi-Fi must be ON for Wi-Fi Direct. If the user turns
     // it off while the P2P group is running, the group dies silently on some
@@ -180,10 +187,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnScan).setOnClickListener {
-            if (hasAdvPermissions()) bleAdvertiser.start()
+            if (hasAdvPermissions()) startAll()
             else advPermissionLauncher.launch(advPermissions)
         }
-        findViewById<Button>(R.id.btnStopScan).setOnClickListener { bleAdvertiser.stop() }
+        findViewById<Button>(R.id.btnStopScan).setOnClickListener { stopAll() }
 
     }
 
@@ -195,7 +202,7 @@ class MainActivity : AppCompatActivity() {
             p2pChannel?.close()
             p2pChannel = null
         }
-        bleAdvertiser.stop()
+        stopAll()
         super.onDestroy()
     }
 
@@ -217,7 +224,7 @@ private fun hasAdvPermissions() = advPermissions.all {
 private val advPermissionLauncher = registerForActivityResult(
     ActivityResultContracts.RequestMultiplePermissions()
 ) { results ->
-    if (results.values.all { it }) bleAdvertiser.start()
+    if (results.values.all { it }) startAll()
     else tvLog.append("\nBluetooth permission denied")
 }
 
