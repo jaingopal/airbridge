@@ -21,7 +21,7 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 /**
- * Test-only GATT server (the phone is the BLE peripheral).
+ * GATT server (the phone is the BLE peripheral). CONSOLIDATED version for step 8.
  *
  *  - WRITE characteristic  ("Control In"):  the Mac writes messages here.
  *  - NOTIFY characteristic ("Control Out"): the phone pushes messages to the Mac here.
@@ -30,17 +30,22 @@ import java.util.UUID
  *
  * Flow: Mac connects -> subscribes -> Mac sends HELLO -> phone replies HELLO.
  * After that EITHER side can send an OFFER; the other side answers ACCEPT or REJECT.
+ * When an offer is accepted (in either direction), [onLinkNeeded] fires on the PHONE,
+ * because the phone always hosts the Wi-Fi link. The activity then starts the hotspot and
+ * the file transfer, and calls [sendHotspot] (or [sendLinkError]) to tell the Mac.
+ *
  * State is kept PER CONNECTION, because several Macs could connect.
  *
- * @param onIncomingOffer  called when the Mac offers a file: show a prompt, then call respond().
- * @param onOfferCancelled called when an offer we are showing a prompt for goes away
- *                         (sender cancelled, timed out, or disconnected): dismiss the prompt.
+ * @param onIncomingOffer  the Mac offers a file: show a prompt, then call respond().
+ * @param onOfferCancelled an offer we are showing a prompt for went away: dismiss the prompt.
+ * @param onLinkNeeded     an offer was accepted (either direction): start the hotspot and the transfer.
  */
 class GattServer(
     private val context: Context,
     private val onLog: (String) -> Unit,
     private val onIncomingOffer: (sessionId: String, peerName: String, fileName: String, fileSize: Long) -> Unit,
-    private val onOfferCancelled: () -> Unit
+    private val onOfferCancelled: () -> Unit,
+    private val onLinkNeeded: (sessionId: String, weAreSender: Boolean, fileName: String, fileSize: Long) -> Unit
 ) {
     companion object {
         // Must match PROTOCOL.md and the Mac app exactly.
@@ -50,6 +55,7 @@ class GattServer(
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         // true = force tiny 18-byte chunks (BLE worst case) so chunking is clearly exercised.
+        // These messages are small, so you can switch it to false now.
         const val FORCE_SMALL_CHUNKS = true
 
         const val MAX_MESSAGE = 4096
@@ -101,7 +107,7 @@ class GattServer(
         private fun reset() { buf.reset(); msgId = -1; chunks = 0 }
     }
 
-    /** One file offer that is waiting for an answer. (After ACCEPT the real transfer will take over later.) */
+    /** One file offer that is waiting for an answer. */
     private class Session(
         val id: String,
         val weAreSender: Boolean,
@@ -119,8 +125,11 @@ class GattServer(
         var sending = false
         var nextMsgId = 0
 
-        var session: Session? = null      // null = idle (READY)
+        var session: Session? = null      // null = idle (READY): an offer waiting for an answer
         var timeout: Runnable? = null
+
+        /** The session whose Wi-Fi link is being set up. Used to find this connection again later. */
+        var linkSessionId: String? = null
     }
 
     private val conns = HashMap<String, Conn>()   // key = device address
@@ -318,60 +327,23 @@ class GattServer(
         onIncomingOffer(sid, conn.peerName, fileName, size)
     }
 
-    fun send_hotspot_info(info: Hotspot.Info) {
-        // 1. Find the connected Mac
-        val conn = synchronized(conns) { conns.values.firstOrNull { it.subscribed && it.gotHello } }
-        if (conn == null) {
-            onLog("Can't send hotspot info: no Mac is connected and ready")
-            return
-        }
-
-        synchronized(conn) {
-            onLog("TX HOTSPOT INFO to ${conn.peerName}. SSID: ${info.ssid}, IP: ${info.host}")
-            
-            // 2. Pack the Wi-Fi Direct SoftAP credentials into JSON
-            val json = JSONObject().apply {
-                put("t", "hotspot")          // Tells the Mac: "Here are the network credentials"
-                put("ssid", info.ssid)       // The Android SoftAP network name
-                put("password", info.password) // The network password
-                put("host", info.host)       // The Android device's IP address (usually 192.168.49.1)
-                put("band", info.band)       // 2.4GHz or 5GHz info (if needed by your Mac app)
-            }
-
-            onLog("ssid is ${info.ssid} and password is ${info.password}")
-            
-            // 3. Send the chunks over BLE
-            sendJson(conn, json)
-        }
-    }
-
-    /** The Mac accepted the file we offered. */
+    /** The Mac accepted the file WE offered, so we are the sender and must set up the link. */
     private fun onAccept(conn: Conn, json: JSONObject) {
         val sid = json.optString("session_id")
+        var accepted: Session? = null
         synchronized(conn) {
             val s = conn.session
-            if (s == null || !s.weAreSender || s.id != sid) {
+            if (s != null && s.weAreSender && s.id == sid) {
+                cancelTimeout(conn)
+                conn.session = null
+                conn.linkSessionId = s.id
+                onLog("ACCEPTED by ${conn.peerName}: \"${s.fileName}\"")
+                accepted = s
+            } else {
                 onLog("Ignoring ACCEPT for an unknown session")
-                return
             }
-            cancelTimeout(conn)
-            conn.session = null   // later steps continue from here: link setup, transfer
-            onLog("ACCEPTED by ${conn.peerName}: \"${s.fileName}\". (Link setup comes in the next step.)")  
-            val hotspot = Hotspot(context)
-
-            hotspot.start { result ->
-                result.onSuccess { info ->
-                    send_hotspot_info(info)
-                }
-                result.onFailure { e ->
-                    val problem = (e as? Hotspot.HotspotException)?.problem
-                    onLog("Hotspot failed: $problem")
-                    // WIFI_OFF, PERMISSION_MISSING, TETHERING_ACTIVE, BUSY, UNSUPPORTED, TIMEOUT, FAILED
-                }
-            }
-
-            // hotspot.stop()
         }
+        accepted?.let { onLinkNeeded(it.id, it.weAreSender, it.fileName, it.fileSize) }
     }
 
     /** Either the Mac declined our offer, or the Mac (as sender) cancelled its own offer. */
@@ -410,7 +382,7 @@ class GattServer(
 
     // ---------------------------------------------------------------- actions called from the UI
 
-    /** Offer a file to the first Mac that is connected and ready. (No real file yet: name and size only.) */
+    /** Offer a file to the first Mac that is connected and ready. Name and size come from the real file. */
     fun offer(fileName: String, fileSize: Long) {
         val conn = synchronized(conns) { conns.values.firstOrNull { it.subscribed && it.gotHello } }
         if (conn == null) {
@@ -437,13 +409,14 @@ class GattServer(
         }
     }
 
-    /** The user answered the prompt for an incoming offer. */
+    /** The user answered the prompt for an incoming offer. Accepting makes us the RECEIVER. */
     fun respond(sessionId: String, accept: Boolean) {
         val conn = synchronized(conns) { conns.values.firstOrNull { it.session?.id == sessionId } }
         if (conn == null) {
             onLog("That offer is no longer active")
             return
         }
+        var accepted: Session? = null
         synchronized(conn) {
             val s = conn.session
             if (s == null || s.id != sessionId || s.weAreSender) {
@@ -451,22 +424,12 @@ class GattServer(
                 return
             }
             cancelTimeout(conn)
-            conn.session = null   // later steps continue from here on ACCEPT
+            conn.session = null
             if (accept) {
+                conn.linkSessionId = sessionId
                 sendJson(conn, JSONObject().put("t", "accept").put("session_id", sessionId))
-                onLog("You ACCEPTED \"${s.fileName}\". (Link setup comes in the next step.)")
-                val hotspot = Hotspot(context)
-
-                hotspot.start { result ->
-                    result.onSuccess { info ->
-                        send_hotspot_info(info)
-                    }
-                    result.onFailure { e ->
-                        val problem = (e as? Hotspot.HotspotException)?.problem
-                        onLog("Hotspot failed: $problem")
-                        // WIFI_OFF, PERMISSION_MISSING, TETHERING_ACTIVE, BUSY, UNSUPPORTED, TIMEOUT, FAILED
-                    }
-                }
+                onLog("You ACCEPTED \"${s.fileName}\"")
+                accepted = s
             } else {
                 sendJson(
                     conn,
@@ -475,6 +438,37 @@ class GattServer(
                 onLog("You DECLINED \"${s.fileName}\"")
             }
         }
+        accepted?.let { onLinkNeeded(it.id, it.weAreSender, it.fileName, it.fileSize) }
+    }
+
+    /**
+     * Tell the Mac which Wi-Fi network to join and which port to connect to.
+     * Call this only AFTER the hotspot is up and the TCP port is listening.
+     * [host] may be null; the Mac then uses its default gateway.
+     */
+    fun sendHotspot(sessionId: String, ssid: String, password: String, host: String?, port: Int) {
+        val conn = synchronized(conns) { conns.values.firstOrNull { it.linkSessionId == sessionId } }
+        if (conn == null) {
+            onLog("Can't send the Wi-Fi details: the Mac is no longer connected")
+            return
+        }
+        sendJson(
+            conn,
+            JSONObject()
+                .put("t", "hotspot")
+                .put("session_id", sessionId)
+                .put("ssid", ssid)
+                .put("password", password)      // TEMPORARY: sent in the clear until step 10 (encryption)
+                .put("host", host ?: "")
+                .put("port", port)
+        )
+        onLog("TX Wi-Fi details to ${conn.peerName} (network $ssid, port $port)")
+    }
+
+    /** Tell the Mac that the link could not be set up, so it stops waiting. */
+    fun sendLinkError(sessionId: String, message: String) {
+        val conn = synchronized(conns) { conns.values.firstOrNull { it.linkSessionId == sessionId } } ?: return
+        sendError(conn, sessionId, "HOTSPOT_FAILED", message)
     }
 
     // ---------------------------------------------------------------- timeouts

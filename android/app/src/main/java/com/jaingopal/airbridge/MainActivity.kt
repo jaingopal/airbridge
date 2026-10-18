@@ -26,6 +26,9 @@ import androidx.core.content.ContextCompat
 import android.text.format.Formatter
 import android.widget.EditText
 import androidx.appcompat.app.AlertDialog
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -68,14 +71,59 @@ class MainActivity : AppCompatActivity() {
    // for offer accept and reject 
    private var offerDialog: AlertDialog? = null
 
+    private val hotspot by lazy { Hotspot(this) }   
+
+   private fun startLinkFor(sessionId: String, weAreSender: Boolean, fileName: String, fileSize: Long) {
+        runOnUiThread {
+            tvLog.append("\nStarting the link for the transfer...")
+            tvProgress.text = ""
+
+            if (!hotspot.hasPermission()) {
+                gattServer.sendLinkError(sessionId, "The phone is missing the Wi-Fi permission")
+                return@runOnUiThread
+            }
+            if (weAreSender && offeredUri == null) {
+                gattServer.sendLinkError(sessionId, "No file is selected on the phone")
+                return@runOnUiThread
+            }
+            if (hotspot.isActive) hotspot.stop()
+
+            // Open the listening port BEFORE the Mac can possibly connect.
+            val port = fileTransfer.start(
+                FileTransfer.Expected(sessionId, weAreSender, fileName, fileSize, if (weAreSender) offeredUri else null)
+            )
+            if (port < 0) {
+                gattServer.sendLinkError(sessionId, "The phone could not open a port")
+                return@runOnUiThread
+            }
+
+            hotspot.start { result ->
+                result.onSuccess { info ->
+                    tvLog.append("\nHotspot ready: ${info.ssid} (${info.band}), port $port")
+                    gattServer.sendHotspot(sessionId, info.ssid, info.password, info.host, port)
+                }
+                result.onFailure { e ->
+                    tvLog.append("\nHotspot failed: ${e.message}")
+                    val problem = (e as? Hotspot.HotspotException)?.problem
+                    if (problem == Hotspot.Problem.WIFI_OFF && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        openWifiSettings()
+                    }
+                    fileTransfer.stop()
+                    gattServer.sendLinkError(sessionId, e.message ?: "Hotspot failed")
+                }
+            }
+        }
+    }
+
     private val gattServer by lazy {
         GattServer(
             context = this,
             onLog = { msg -> runOnUiThread { tvLog.append("\n$msg") } },
-            onIncomingOffer = { sessionId, peerName, fileName, size ->
-                showOfferPrompt(sessionId, peerName, fileName, size)
-            },
-            onOfferCancelled = { dismissOfferPrompt() }
+            onIncomingOffer = { sessionId, peerName, fileName, size -> showOfferPrompt(sessionId, peerName, fileName, size) },
+            onOfferCancelled = { dismissOfferPrompt() },
+            onLinkNeeded = { sessionId, weAreSender, fileName, fileSize ->      // <-- new
+                startLinkFor(sessionId, weAreSender, fileName, fileSize)
+            }
         )
     }
 
@@ -229,6 +277,10 @@ class MainActivity : AppCompatActivity() {
             val name = findViewById<EditText>(R.id.etFileName).text.toString().ifBlank { "holiday.mp4" }
             gattServer.offer(name, 734_003_200L)   // fake 700 MB size, no real file yet
         }
+
+        findViewById<Button>(R.id.btnOffer).setOnClickListener {
+            pickFile.launch(arrayOf("*/*"))
+        }
     }
 
     override fun onDestroy() {
@@ -239,6 +291,7 @@ class MainActivity : AppCompatActivity() {
             p2pChannel?.close()
             p2pChannel = null
         }
+        fileTransfer.stop()
         stopAll()
         super.onDestroy()
     }
@@ -544,6 +597,58 @@ class MainActivity : AppCompatActivity() {
         tvSsid.text = "SSID: Stopped"
         tvPassword.text = "Password: Stopped"
         tvBand.text = "Band: Stopped"
+    }
+
+    //file transfer 
+    private val tvProgress: TextView by lazy { findViewById(R.id.tvProgress) }
+    private var offeredUri: Uri? = null      // the file the user picked, while the phone is the sender
+
+    private val fileTransfer by lazy {
+        FileTransfer(
+            context = this,
+            onLog = { msg -> runOnUiThread { tvLog.append("\n$msg") } },
+            onProgress = { done, total, bytesPerSecond ->
+                runOnUiThread {
+                    val percent = if (total > 0) done * 100 / total else 0
+                    tvProgress.text = String.format(
+                        Locale.US, "%d%%   %.1f / %.1f MB   %.1f MB/s (%.0f Mbit/s)",
+                        percent, done / 1e6, total / 1e6, bytesPerSecond / 1e6, bytesPerSecond * 8 / 1e6
+                    )
+                }
+            },
+            onFinished = { _, success, message ->
+                runOnUiThread {
+                    tvLog.append("\n${if (success) "TRANSFER OK" else "TRANSFER FAILED"}: $message")
+                    hotspot.stop()          // shut the network down, so the Mac can go back to its own Wi-Fi
+                    offeredUri = null
+                }
+            }
+        )
+    }
+
+    // The system file picker. Works for any file, no storage permission needed.
+    private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+
+        var name = "file"
+        var size = -1L
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val nameCol = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeCol = c.getColumnIndex(OpenableColumns.SIZE)
+                if (nameCol >= 0) name = c.getString(nameCol) ?: name
+                if (sizeCol >= 0 && !c.isNull(sizeCol)) size = c.getLong(sizeCol)
+            }
+        }
+        if (size <= 0) {
+            size = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        }
+        if (size <= 0) {
+            tvLog.append("\nCan't offer: the file is empty or its size is unknown")
+            return@registerForActivityResult
+        }
+        offeredUri = uri
+        gattServer.offer(name, size)        // real name and real size now
     }
 
     // ─── Common helpers ───────────────────────────────────────────────────────

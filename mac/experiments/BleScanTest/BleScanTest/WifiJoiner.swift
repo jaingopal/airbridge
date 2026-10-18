@@ -223,6 +223,32 @@ final class WiFiJoiner {
         return nil
     }
 
+    /// The default gateway of the current network. When the phone hosts the network, that IS the phone.
+    /// Use it when the phone did not send a host address (LocalOnlyHotspot fallback).
+    func gatewayAddress() -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/sbin/route")
+        process.arguments = ["-n", "get", "default"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        process.waitUntilExit()
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        for line in output.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("gateway:") {
+                return trimmed.replacingOccurrences(of: "gateway:", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
     /// Full error details, so a failure like "tmpErr" can actually be diagnosed.
     private func describe(_ error: Error) -> String {
         let ns = error as NSError

@@ -53,6 +53,12 @@
     <Button android:id="@+id/btnOffer" android:layout_width="wrap_content"
         android:layout_height="wrap_content" android:text="Offer file to Mac"/>
 
+    <TextView
+    android:id="@+id/tvProgress"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:text="" />
+
 
     <ScrollView
         android:layout_width="match_parent"

@@ -4,6 +4,7 @@ import CoreBluetooth
 import CoreWLAN
 import CoreLocation
 import Network
+import AppKit
 
 // MARK: - Framing (PROTOCOL.md section 3.6)
 func makeChunks(_ message: Data, msgId: UInt8, maxPayload: Int) -> [Data] {
@@ -130,12 +131,32 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private let joiner = WiFiJoiner()
     private var previousSSID: String?
     private var tcpConnection: NWConnection?
+    
+    // File transfer
+    private let transfer = FileTransferClient()
+    private var linkJob: FileTransferClient.Job?
+    private var offeredURL: URL?
+    private var linkTimeoutItem: DispatchWorkItem?
+    @Published var progress: Double = 0
+    @Published var progressText = ""
 
     override init() {
         super.init()
         central = CBCentralManager(delegate: self, queue: nil)
         locationManager.delegate = self
         joiner.onLog = { [weak self] in self?.addLog($0) }
+        transfer.onLog = { [weak self] in self?.addLog($0) }
+        transfer.onProgress = { [weak self] done, total, bytesPerSecond in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.progress = total > 0 ? Double(done) / Double(total) : 0
+                self.progressText = String(
+                    format: "%.0f%%   %.1f / %.1f MB   %.1f MB/s (%.0f Mbit/s)",
+                    self.progress * 100, Double(done) / 1e6, Double(total) / 1e6,
+                    bytesPerSecond / 1e6, bytesPerSecond * 8 / 1e6
+                )
+            }
+        }
     }
 
     private func addLog(_ text: String) {
@@ -298,15 +319,23 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     // MARK: BLE Actions & Timeouts
 
-    func offer(fileName: String, fileSize: Int64 = 734_003_200) {
+    func offerFile(_ url: URL) {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            addLog("Can't offer: the file is empty or unreadable")
+            return
+        }
         guard ready, peerHello, session == nil else { return }
-        let id = GattClient.newSessionID()
-        session = Session(id: id, weAreSender: true, fileName: fileName, fileSize: fileSize)
-        armTimeout(sessionID: id, seconds: GattClient.offerTimeout, weAreSender: true)
-        addLog("TX OFFER: \"\(fileName)\" (\(sizeText(fileSize))). Waiting 30s...")
-        sendJSON(["t": "offer", "session_id": id, "file_name": fileName, "file_size": fileSize])
-    }
 
+        offeredURL = url
+        let id = GattClient.newSessionID()
+        session = Session(id: id, weAreSender: true, fileName: url.lastPathComponent, fileSize: size)
+        armTimeout(sessionID: id, seconds: GattClient.offerTimeout, weAreSender: true)
+        addLog("TX OFFER: \"\(url.lastPathComponent)\" (\(sizeText(size))). Waiting 30s...")
+        sendJSON(["t": "offer", "session_id": id, "file_name": url.lastPathComponent, "file_size": size])
+    }
+    
     func respond(accept: Bool) {
         guard let offer = incomingOffer, let s = session, s.id == offer.id, !s.weAreSender else { return }
         cancelTimeout()
@@ -315,6 +344,9 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         if accept {
             sendJSON(["t": "accept", "session_id": s.id])
             addLog("ACCEPTED \"\(s.fileName)\". Waiting for Hotspot credentials...")
+            linkJob = FileTransferClient.Job(sessionID: s.id, weAreSender: false,
+                                             fileName: s.fileName, fileSize: s.fileSize, sourceURL: nil)
+            armLinkTimeout()
         } else {
             sendJSON(["t": "reject", "session_id": s.id, "reason": "declined"])
             addLog("DECLINED \"\(s.fileName)\"")
@@ -420,11 +452,30 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         addLog("RX OFFER: \"\(fileName)\"")
     }
 
+    private func armLinkTimeout() {
+        linkTimeoutItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.linkJob != nil else { return }
+            self.linkJob = nil
+            self.addLog("The phone did not send Wi-Fi details within 45 s. Cancelled.")
+        }
+        linkTimeoutItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45, execute: item)
+    }
+
+    private func cancelLinkTimeout() {
+        linkTimeoutItem?.cancel()
+        linkTimeoutItem = nil
+    }
+    
     private func handleAccept(_ object: [String: Any]) {
         let sid = object["session_id"] as? String ?? ""
         guard let s = session, s.weAreSender, s.id == sid else { return }
         cancelTimeout()
         session = nil
+        linkJob = FileTransferClient.Job(sessionID: sid, weAreSender: true,
+                                         fileName: s.fileName, fileSize: s.fileSize, sourceURL: offeredURL)
+        armLinkTimeout()
         addLog("ACCEPTED. Phone is setting up SoftAP...")
     }
 
@@ -440,32 +491,65 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         session = nil
         incomingOffer = nil
         addLog("RX ERROR: \(object["msg"] as? String ?? "Unknown")")
+        cancelLinkTimeout()
+        linkJob = nil
     }
 
     // MARK: The BLE -> Wi-Fi Handoff
 
     private func handleHotspot(_ object: [String: Any]) {
+        let sid = object["session_id"] as? String ?? ""
+        guard let job = linkJob, job.sessionID == sid else {
+            addLog("Ignoring Wi-Fi details for an unknown session")
+            return
+        }
+        cancelLinkTimeout()
+
         let ssid = object["ssid"] as? String ?? ""
         let password = object["password"] as? String ?? ""
-        let host = object["host"] as? String ?? ""
-        
-        addLog("RX HOTSPOT CREDENTIALS")
-        addLog("SSID: \(ssid)")
-        addLog("Password: \(password)")
-        addLog("Host IP: \(host)")
-        
-        if !ssid.isEmpty {
-            joinHotspot(ssid: ssid, password: password, host: host)
-        }
-    }
+        let hostFromPhone = object["host"] as? String ?? ""
+        let port = (object["port"] as? NSNumber)?.intValue ?? 0
+        addLog("RX Wi-Fi details: \(ssid), port \(port)")      // the password is not logged any more
 
-    private func joinHotspot(ssid: String, password: String, host: String) {
-        let status = locationManager.authorizationStatus
+        guard !ssid.isEmpty, port > 0, port <= 65535 else {
+            addLog("The Wi-Fi details are incomplete. Cancelled.")
+            linkJob = nil
+            return
+        }
+
         let allowed = (locationManager.authorizationStatus == .authorizedAlways)
         wifiBusy = true
-        joiner.join(ssid: ssid, password: password, locationAllowed: allowed) { [weak self] ok, ip in
-            DispatchQueue.main.async { self?.wifiBusy = false }
-            self?.addLog(ok ? "WIFI: ready to connect to \(host)" : "WIFI: join failed")
+        progress = 0
+        progressText = ""
+
+        joiner.join(ssid: ssid, password: password, locationAllowed: allowed) { [weak self] joined, _ in
+            guard let self = self else { return }
+            DispatchQueue.main.async { self.wifiBusy = false }
+
+            guard joined else {
+                self.addLog("WIFI: could not join, transfer cancelled")
+                DispatchQueue.main.async { self.linkJob = nil }
+                return
+            }
+
+            // Wi-Fi Direct sends the phone's address. The fallback hotspot does not: use the gateway.
+            var host = hostFromPhone
+            if host.isEmpty { host = self.joiner.gatewayAddress() ?? "" }
+            guard !host.isEmpty else {
+                self.addLog("Could not work out the phone's address, transfer cancelled")
+                DispatchQueue.main.async { self.linkJob = nil }
+                self.restoreWiFi()
+                return
+            }
+
+            self.addLog("TRANSFER: connecting to \(host):\(port)")
+            self.transfer.run(host: host, port: UInt16(port), job: job) { [weak self] ok, message in
+                guard let self = self else { return }
+                self.addLog(ok ? "TRANSFER OK: \(message)" : "TRANSFER FAILED: \(message)")
+                DispatchQueue.main.async { self.linkJob = nil }
+                // Give the phone a moment to shut its network down, then go back to the normal Wi-Fi.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.restoreWiFi() }
+            }
         }
     }
     
@@ -473,14 +557,25 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         wifiBusy = true
         joiner.restore { [weak self] _ in DispatchQueue.main.async { self?.wifiBusy = false } }
     }
+    
+        
 }
 
 // MARK: - UI
 
 struct ContentView: View {
     @StateObject private var client = GattClient()
-    @State private var fileName = "holiday.mp4"
+    
 
+    func pickFile() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("AirBridge Mac Client").font(.title2)
@@ -499,9 +594,15 @@ struct ContentView: View {
             if let name = client.connectedName {
                 Text("Connected to \(name)").bold()
                 HStack {
-                    TextField("File name to offer", text: $fileName)
-                    Button("Offer file to phone") { client.offer(fileName: fileName) }
-                        .disabled(!client.peerHello || fileName.isEmpty)
+                    Button("Choose file and offer to phone") {
+                        if let url = pickFile() { client.offerFile(url) }
+                    }
+                    .disabled(!client.peerHello)
+                }
+
+                if !client.progressText.isEmpty {
+                    ProgressView(value: client.progress)
+                    Text(client.progressText).font(.system(.body, design: .monospaced))
                 }
                 
                 HStack {
