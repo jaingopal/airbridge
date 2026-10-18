@@ -2,33 +2,22 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 
-// MARK: - Icon in the menu bar
-
-struct MenuBarLabel: View {
-    @ObservedObject private var client = GattClient.shared
-
-    var body: some View {
-        Image(systemName: symbol)
-    }
-
-    private var symbol: String {
-        if client.linkActive { return "arrow.left.arrow.right.circle.fill" }
-        if client.connectedID != nil { return "antenna.radiowaves.left.and.right.circle.fill" }
-        return client.isScanning ? "antenna.radiowaves.left.and.right"
-                                 : "antenna.radiowaves.left.and.right.slash"
-    }
-}
-
-// MARK: - The pop-up
+// The pop-up shown when the menu bar icon is clicked (hosted in an NSPopover by StatusBarController).
 
 struct MenuBarView: View {
     @ObservedObject private var client = GattClient.shared
-    @Environment(\.openWindow) private var openWindow
     @State private var loginStatus = LaunchAtLogin.status
+
+    let openMainWindow: () -> Void
+
+    init(openMainWindow: @escaping () -> Void) {
+        self.openMainWindow = openMainWindow
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // The switch: off = stop scanning AND leave the phone, on = start scanning.
+            // The switch: off = stop scanning AND leave the phone, on = start scanning
+            // (after checking Bluetooth, Location, Wi-Fi and Downloads access).
             Toggle(isOn: Binding(get: { client.isScanning }, set: { client.setScanning($0) })) {
                 Text("Scan for phones").font(.headline)
             }
@@ -78,8 +67,9 @@ struct MenuBarView: View {
             return client.linkActive ? "Transferring with \(name)" : "Connected to \(name). Click its name to disconnect."
         }
         if client.connectingID != nil { return "Connecting..." }
+        if !client.isScanning { return "Scanning is off" }
         if client.stateText != "Bluetooth: on" { return client.stateText }
-        return client.isScanning ? "Looking for phones..." : "Scanning is off"
+        return "Looking for phones..."
     }
 
     private var transferSection: some View {
@@ -103,10 +93,7 @@ struct MenuBarView: View {
                 .disabled(!client.canOffer)
         }
 
-        Button("Open AirBridge window") {
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        Button("Open AirBridge window") { openMainWindow() }
 
         Toggle("Launch at login", isOn: loginBinding)
 

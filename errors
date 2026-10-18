@@ -1,21 +1,2 @@
-1. which ones to take and which ones to not 
-
-        let ws = NSWorkspace.shared.notificationCenter
-        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.systemAsleep = true; self?.applyScanPolicy() }
-        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.systemAsleep = false; self?.applyScanPolicy() }
-        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.displayAsleep = true; self?.applyScanPolicy() }
-        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.displayAsleep = false; self?.applyScanPolicy() }
-        
-        let nc = NotificationCenter.default
-        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refreshUIActive() }
-        nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshUIActive() } }
-        nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refreshUIActive() }
-        nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshUIActive() } }
+1. let's say i am on desktop window and i turned on the pop up then i went to other window and when i come back this window is again there which is wrong because it should be inactive and not there 
+2. if i have turned on scanning and then turn off bluetooth or any other thing then it should turn off the scanning don't give any warning yet but after he does try to turn on scan then will give the warning 

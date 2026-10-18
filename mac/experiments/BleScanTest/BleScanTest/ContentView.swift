@@ -200,13 +200,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.displayAsleep = false; self?.applyScanPolicy() }
         
-        let nc = NotificationCenter.default
-        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                     NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
-            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                DispatchQueue.main.async { self?.refreshUIActive() }   // look at the final state, not the transition
-            }
-        }
+        
     }
     
     // MARK: Scanning: only while the user is looking at the window or the menu
@@ -216,83 +210,213 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private var scanResumedAt = Date.distantPast
     private var systemAsleep = false
     private var displayAsleep = false
-    private var uiActive = false {
-        didSet { if uiActive != oldValue { applyScanPolicy() } }
-    }
-
-    /// "In use" = one of our windows is the key window (main window, menu pop-up, offer panel).
-    private func refreshUIActive() { uiActive = NSApp.keyWindow != nil }
+    var menuOpen = false { didSet { if menuOpen != oldValue { applyScanPolicy() } } }
+    var mainWindowActive = false { didSet { if mainWindowActive != oldValue { applyScanPolicy() } } }
+    private var uiActive: Bool { menuOpen || mainWindowActive }
 
     func startScan() { setScanning(true) }
     func stopScan()  { setScanning(false) }
 
+    private var pendingScanStart = false
+    private var startupChecked = false
+
     func setScanning(_ on: Bool) {
-        if !on && linkActive {
-            addLog("A transfer is running. Cancel it before turning scanning off.")
-            objectWillChange.send()                 // makes the switch snap back
+        if on {
+            if isScanning { applyScanPolicy() } else { requestStart() }
             return
         }
-        if isScanning != on {
-            isScanning = on
-            UserDefaults.standard.set(on, forKey: "scan_enabled")
-            addLog(on ? "Scanning on" : "Scanning off")
-            if !on {
-                // Stopping the scan also leaves the phone.
-                if connected != nil { cancelEverything(notifyPhone: true, resumeScanning: false) }
-                phones.removeAll()
-                lastSeen.removeAll()
-                peripherals = peripherals.filter { $0.key == connectedID || $0.key == connectingID }
+        if linkActive {
+            addLog("A transfer is running. Cancel it before turning scanning off.")
+            objectWillChange.send()
+            return
+        }
+        guard isScanning else { applyScanPolicy(); return }
+        isScanning = false
+        UserDefaults.standard.set(false, forKey: "scan_enabled")
+        addLog("Scanning off")
+        if connected != nil { cancelEverything(notifyPhone: true, resumeScanning: false) }
+        phones.removeAll()
+        lastSeen.removeAll()
+        peripherals = peripherals.filter { $0.key == connectedID || $0.key == connectingID }
+        applyScanPolicy()
+    }
+
+    private func commitScanOn() {
+        isScanning = true
+        UserDefaults.standard.set(true, forKey: "scan_enabled")
+        addLog("Scanning on")
+        applyScanPolicy()
+    }
+    
+    //requirements
+    private enum Requirement {
+        case bluetoothOff, bluetoothDenied, bluetoothUnsupported, bluetoothStarting
+        case locationUndecided, locationDenied
+        case wifiOff, wifiMissing
+        case downloadsDenied
+
+        var title: String {
+            switch self {
+            case .bluetoothOff: return "Bluetooth is off"
+            case .bluetoothDenied: return "Bluetooth access is not allowed"
+            case .bluetoothUnsupported: return "This Mac can't use Bluetooth LE"
+            case .bluetoothStarting: return "Bluetooth is still starting"
+            case .locationUndecided, .locationDenied: return "Location access is needed"
+            case .wifiOff: return "Wi-Fi is off"
+            case .wifiMissing: return "No Wi-Fi adapter found"
+            case .downloadsDenied: return "AirBridge can't save to Downloads"
             }
         }
-        applyScanPolicy()
+        var message: String {
+            switch self {
+            case .bluetoothOff: return "Turn on Bluetooth to find your phone, then turn scanning on again."
+            case .bluetoothDenied: return "Allow AirBridge under Privacy & Security > Bluetooth, then turn scanning on again."
+            case .bluetoothUnsupported: return "AirBridge needs Bluetooth Low Energy."
+            case .bluetoothStarting: return "Try again in a moment."
+            case .locationUndecided, .locationDenied:
+                return "macOS only lets apps read Wi-Fi network names with Location access. AirBridge does not track your location. Allow it under Privacy & Security > Location Services, then turn scanning on again."
+            case .wifiOff: return "AirBridge joins the phone's temporary Wi-Fi network to move files. Turn Wi-Fi on (you don't need to connect to a network), then turn scanning on again."
+            case .wifiMissing: return "AirBridge needs Wi-Fi to move files."
+            case .downloadsDenied: return "Allow it under Privacy & Security > Files & Folders > AirBridge > Downloads Folder, then turn scanning on again."
+            }
+        }
+        var settingsURL: String? {
+            switch self {
+            case .bluetoothOff: return "x-apple.systempreferences:com.apple.BluetoothSettings"
+            case .bluetoothDenied: return "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
+            case .locationDenied: return "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"
+            case .wifiOff: return "x-apple.systempreferences:com.apple.wifi-settings-extension"
+            case .downloadsDenied: return "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+            default: return nil
+            }
+        }
+    }
+
+    private func firstUnmetRequirement(includeDownloads: Bool) -> Requirement? {
+        switch central.state {
+        case .poweredOn: break
+        case .poweredOff: return .bluetoothOff
+        case .unauthorized: return .bluetoothDenied
+        case .unsupported: return .bluetoothUnsupported
+        default: return .bluetoothStarting
+        }
+        switch locationManager.authorizationStatus {
+        case .authorizedAlways, .authorizedWhenInUse: break
+        case .notDetermined: return .locationUndecided
+        default: return .locationDenied
+        }
+        if let wifi = CWWiFiClient.shared().interface() {
+            if !wifi.powerOn() { return .wifiOff }
+        } else {
+            return .wifiMissing
+        }
+        if includeDownloads && !canWriteToDownloads() { return .downloadsDenied }
+        return nil
+    }
+
+    private func requestStart() {
+        guard let problem = firstUnmetRequirement(includeDownloads: true) else {
+            pendingScanStart = false
+            commitScanOn()
+            return
+        }
+        switch problem {
+        case .locationUndecided:
+            pendingScanStart = true                       // continues in locationManagerDidChangeAuthorization
+            addLog("Asking for Location permission (needed to read Wi-Fi network names)")
+            NSApp.activate(ignoringOtherApps: true)
+            locationManager.requestWhenInUseAuthorization()
+        default:
+            pendingScanStart = false
+            addLog("Not scanning yet: \(problem.title)")
+            DispatchQueue.main.async { self.showRequirementAlert(problem) }
+        }
+        objectWillChange.send()                           // the switch snaps back to off
+    }
+
+    private func showRequirementAlert(_ r: Requirement) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = r.title
+        alert.informativeText = r.message
+        if r.settingsURL != nil {
+            alert.addButton(withTitle: "Open Settings")
+            alert.addButton(withTitle: "Cancel")
+        } else {
+            alert.addButton(withTitle: "OK")
+        }
+        if alert.runModal() == .alertFirstButtonReturn, let s = r.settingsURL {
+            if let url = URL(string: s), NSWorkspace.shared.open(url) { return }
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
+        }
     }
 
     private var scanAllowed: Bool {
         isScanning && uiActive && central.state == .poweredOn && !systemAsleep && !displayAsleep
     }
 
+    
+
+    func scanNow() { applyScanPolicy() }
+
+    
+
+    private var scanStoppedAt = Date.distantPast
+
     func applyScanPolicy() {
         scanTimer?.invalidate(); scanTimer = nil
         guard scanAllowed else { stopRadioScan(); return }
         startRadioScan()
-        scheduleScanTimer(after: 2) { [weak self] in self?.activeTick() }
+        scheduleScanTimer(after: 1) { [weak self] in self?.activeTick() }
     }
 
-    func scanNow() { applyScanPolicy() }
-
-    /// Every 2 s while scanning: drop phones that stopped advertising.
     private func activeTick() {
         guard scanAllowed else { stopRadioScan(); return }
         prunePhones()
-        scheduleScanTimer(after: 2) { [weak self] in self?.activeTick() }
+        scheduleScanTimer(after: 1) { [weak self] in self?.activeTick() }
     }
 
     private func startRadioScan() {
         guard !scanRadioOn else { return }
-        scanResumedAt = Date()
+        // A fresh start for the list only after a real pause, not after a short flicker.
+        if Date().timeIntervalSince(scanStoppedAt) > 5 { scanResumedAt = Date() }
         central.scanForPeripherals(withServices: [GattClient.serviceUUID],
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
         scanRadioOn = true
     }
 
     private func stopRadioScan() {
-        if scanRadioOn { central.stopScan(); scanRadioOn = false }
+        if scanRadioOn { central.stopScan(); scanRadioOn = false; scanStoppedAt = Date() }
     }
 
     private func scheduleScanTimer(after seconds: TimeInterval, _ block: @escaping () -> Void) {
         let t = Timer(timeInterval: seconds, repeats: false) { _ in block() }
-        t.tolerance = 0.5
+        t.tolerance = 0.2
         RunLoop.main.add(t, forMode: .common)
         scanTimer = t
     }
 
     private func prunePhones() {
         let now = Date()
-        phones.removeAll { p in
-            if p.id == connectedID || p.id == connectingID { return false }
-            // Entries left over from before the scan paused get a fresh 8 s to show up again.
-            let seen = max(lastSeen[p.id] ?? Date.distantPast, scanResumedAt)
-            return now.timeIntervalSince(seen) > 8
+        func age(_ p: Phone) -> TimeInterval {
+            now.timeIntervalSince(max(lastSeen[p.id] ?? Date.distantPast, scanResumedAt))
+        }
+        let snapshot = phones
+        var gone = Set<UUID>()
+        for p in snapshot where p.id != connectedID && p.id != connectingID {
+            if age(p) > 5 {
+                gone.insert(p.id)                                   // not heard for 5 s
+            } else if p.name != "(no name yet)", age(p) > 2.5,
+                      snapshot.contains(where: { $0.id != p.id && $0.name == p.name && age($0) < 1.5 }) {
+                gone.insert(p.id)                                   // same name now advertising under a new address
+            }
+        }
+        if !gone.isEmpty {
+            for p in snapshot where gone.contains(p.id) {
+                addLog("Phone gone: \(p.name) (not seen for \(Int(age(p))) s)")
+            }
+            phones.removeAll { gone.contains($0.id) }
         }
         for id in Array(peripherals.keys)
         where id != connectedID && id != connectingID && !phones.contains(where: { $0.id == id }) {
@@ -355,6 +479,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         @unknown default: status = "Unknown"
         }
         addLog("Location status changed: \(status)")
+        if pendingScanStart { pendingScanStart = false; DispatchQueue.main.async { self.requestStart() } }
     }
 
     // MARK: BLE Scanning & Connecting
@@ -370,6 +495,14 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         @unknown default:    stateText = "Bluetooth: unexpected state"
         }
         addLog(stateText)
+        if !startupChecked, central.state != .unknown, central.state != .resetting {
+            startupChecked = true
+            if isScanning, firstUnmetRequirement(includeDownloads: false) != nil {
+                isScanning = false
+                UserDefaults.standard.set(false, forKey: "scan_enabled")
+                addLog("Scanning is off because a requirement is not met. Turn it on to see what is missing.")
+            }
+        }
         applyScanPolicy()
     }
 
@@ -1039,8 +1172,6 @@ struct ContentView: View {
             Text(client.stateText)
 
             HStack {
-                Button("1. Allow Location (For Wi-Fi)") { client.requestLocation() }
-                Spacer()
                 Button("Start scanning") { client.startScan() }.disabled(client.isScanning)
                 Button("Stop scanning") { client.stopScan() }.disabled(!client.isScanning || client.linkActive)
                 if client.connectedName != nil {

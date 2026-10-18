@@ -3,26 +3,17 @@ import Combine
 import ServiceManagement
 
 // IMPORTANT: delete the old `@main` App struct in your project. This file replaces it.
-// Needs macOS 13 or newer (MenuBarExtra, Window, SMAppService).
-// Info.plist: add  "Application is agent (UIElement)" = YES  so there is no Dock icon.
+// Needs macOS 13 or newer.
+// Info.plist: "Application is agent (UIElement)" = YES  (no Dock icon).
 
 @main
 struct AirBridgeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        // The normal window. It is hidden at launch and opened from the menu bar.
-        Window("AirBridge", id: "main") {
-            ContentView()
-        }
-
-        // The menu bar item.
-        MenuBarExtra {
-            MenuBarView()
-        } label: {
-            MenuBarLabel()
-        }
-        .menuBarExtraStyle(.window)
+        // No SwiftUI windows: the menu bar item and the window are created by the app delegate,
+        // which gives exact control over when they open and close.
+        Settings { EmptyView() }
     }
 }
 
@@ -45,21 +36,21 @@ enum LaunchAtLogin {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var offerPanel: OfferPanelController?
+    private var statusBar: StatusBarController?
+    private var mainWindow: MainWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)          // menu bar only, no Dock icon
+
         // Touching `shared` starts Bluetooth right away, even if no window is ever opened.
         let client = GattClient.shared
 
-        // Incoming offers and the sender's security code appear in their own small panel,
-        // so they are visible even when the main window is closed.
+        // Incoming offers and the sender's security code appear in their own small panel.
         offerPanel = OfferPanelController(client: client)
 
-        // The app lives in the menu bar: close the main window that SwiftUI opens at launch.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            NSApp.windows
-                .filter { $0.canBecomeMain && $0.isVisible }
-                .forEach { $0.close() }
-        }
+        let window = MainWindowController(client: client)
+        mainWindow = window
+        statusBar = StatusBarController(client: client, openMainWindow: { window.show() })
 
         // Start at login: switched on once, on the very first run. The user can turn it off in the menu.
         if !UserDefaults.standard.bool(forKey: "login_item_initialized") {
@@ -69,8 +60,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // ---- Finder integration (no App Group needed) ----
 
-        // Tell the Finder extension whenever a phone becomes connected and ready, or goes away,
-        // so "Send via AirBridge" is only shown then.
         client.$peerHello
             .combineLatest(client.$connectedName)
             .sink { hello, name in
@@ -78,13 +67,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // The extension asks for the current state when it starts or after a miss.
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(finderQuery(_:)),
             name: FinderBridge.queryNotification, object: nil,
             suspensionBehavior: .deliverImmediately
         )
-        // The extension asks us to send a file.
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(finderSend(_:)),
             name: FinderBridge.sendNotification, object: nil,
@@ -99,7 +86,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func finderSend(_ note: Notification) {
         guard let path = note.object as? String, !path.isEmpty else { return }
-        // offerFromFinder checks that it is a regular file, that a phone is connected and that we are not busy.
         GattClient.shared.offerFromFinder(URL(fileURLWithPath: path))
     }
 
