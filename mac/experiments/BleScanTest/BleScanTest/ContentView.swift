@@ -143,11 +143,27 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     // File transfer
     private let transfer = FileTransferClient()
-    private var linkJob: FileTransferClient.Job?
+    @Published var linkActive = false          // true from "accepted" until the transfer ends
+
+    private var linkJob: FileTransferClient.Job? {
+        didSet {
+            let active = linkJob != nil
+            if Thread.isMainThread { linkActive = active }
+            else { DispatchQueue.main.async { self.linkActive = active } }
+        }
+    }
+    private var linkStarted = false
+    private var scanAfterDisconnect = false
     private var offeredURL: URL?
     private var linkTimeoutItem: DispatchWorkItem?
     @Published var progress: Double = 0
     @Published var progressText = ""
+    
+    //cancelling file transfer
+    private let epochLock = NSLock()
+    private var _epoch = 0
+    private func currentEpoch() -> Int { epochLock.lock(); defer { epochLock.unlock() }; return _epoch }
+    private func bumpEpoch() { epochLock.lock(); _epoch += 1; epochLock.unlock() }
 
     override init() {
         super.init()
@@ -197,6 +213,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         let work = {
             self.linkJob = nil
             self.senderCode = nil
+            self.linkStarted = false
         }
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
@@ -280,13 +297,88 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         central.connect(peripheral, options: nil)
     }
 
-    func disconnect() {
-        if let p = connected { central.cancelPeripheralConnection(p) }
+
+    /// Plain Bluetooth disconnect, nothing else.
+    private func rawDisconnect() {
+        if let p = connected {
+            central.cancelPeripheralConnection(p)          // didDisconnectPeripheral will start scanning
+        } else if scanAfterDisconnect {
+            scanAfterDisconnect = false
+            startScan()
+        }
     }
 
-    /// Drops the BLE connection after a short delay, so a just-sent error can still reach the phone.
+    /// Drops the BLE connection after a short delay, so a just-sent message can still reach the phone.
     private func disconnectSoon() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.disconnect() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.rawDisconnect() }
+    }
+
+    /// Cancels the offer, the Wi-Fi join, the transfer and the dialogs, then disconnects.
+    /// notifyPhone = false when the phone told us it is stopping (nothing to tell it).
+    func cancelEverything(notifyPhone: Bool) {
+        addLog("Disconnect: cancelling everything")
+        scanAfterDisconnect = true
+        bumpEpoch()                              // a Wi-Fi join still in progress will see this and stop
+
+        // 1. A pending offer (we sent it, or we are showing it): tell the phone it is cancelled.
+        if notifyPhone, let s = session {
+            sendJSON(["t": "reject", "session_id": s.id, "reason": s.weAreSender ? "timeout" : "declined"])
+        }
+        cancelTimeout()
+        cancelLinkTimeout()
+        session = nil
+        incomingOffer = nil        // closes the Incoming file / Security code dialogs
+        senderCode = nil           // closes the sender's code sheet
+        offeredURL = nil
+        
+        if notifyPhone, let job = linkJob {
+            sendError(job.sessionID, code: "CANCELLED", msg: "The Mac cancelled the transfer")
+        }
+        // 2. A running transfer: sends ABORT to the phone and closes the TCP connection.
+        //    Its completion handler then restores the normal Wi-Fi by itself.
+        transfer.cancel()
+        clearLink()
+        progress = 0
+        progressText = ""
+
+        // 3. Bluetooth last, after a moment so the reject can go out.
+        disconnectSoon()
+    }
+    
+    func disconnect() { cancelEverything(notifyPhone: true) }
+    
+    private var onPhoneWiFi = false
+    private var restoreScheduled = false
+
+    /// Goes back to the normal Wi-Fi once, a moment from now, and only if we joined the phone's network.
+    private func scheduleRestore() {
+        DispatchQueue.main.async {
+            guard self.onPhoneWiFi, !self.restoreScheduled else { return }
+            self.restoreScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                self.restoreScheduled = false
+                self.restoreWiFi()
+            }
+        }
+    }
+    
+    /// The Cancel button next to the progress bar: stops the transfer but stays connected over Bluetooth.
+    func cancelTransfer() {
+        guard let job = linkJob else { return }
+        addLog("Cancelling the transfer")
+        bumpEpoch()                       // a Wi-Fi join still in progress will see this and stop
+        cancelLinkTimeout()
+
+        // Tell the phone over Bluetooth, so it closes its port and hotspot even if the file
+        // connection was never opened.
+        sendError(job.sessionID, code: "CANCELLED", msg: "The Mac cancelled the transfer")
+
+        transfer.cancel()                 // sends ABORT and closes the TCP connection if it is open
+        offeredURL = nil
+        clearLink()                       // closes the progress row, linkActive becomes false
+        progress = 0
+        progressText = ""
+        scheduleRestore()                 // back to the normal Wi-Fi if we had joined the phone's
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -308,11 +400,37 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        addLog("Disconnected\(error.map { ": \($0.localizedDescription)" } ?? "")")
-        if let s = session { addLog("Offer \"\(s.fileName)\" dropped (phone disconnected)") }
-        resetConnectionState()
-    }
+        let name = connectedName ?? peerName
+        addLog("Disconnected from \(name)\(error.map { ": \($0.localizedDescription)" } ?? "")")
 
+        // A pending offer or code dialog is dropped (resetConnectionState clears session,
+        // incomingOffer and senderCode, so the dialogs close).
+        if let s = session { addLog("Offer \"\(s.fileName)\" dropped because the phone disconnected") }
+
+        if linkJob != nil {
+            if linkStarted {
+                // Wi-Fi details already arrived. The transfer runs over TCP and does not need Bluetooth.
+                addLog("Bluetooth was lost, but the transfer continues over Wi-Fi")
+            } else {
+                // Waiting for the hotspot message that can no longer arrive.
+                cancelLinkTimeout()
+                clearLink()
+                addLog("Bluetooth was lost before the Wi-Fi details arrived. Cancelled.")
+            }
+        }
+
+        // Forget this phone so the list does not show a stale entry.
+        phones.removeAll { $0.id == peripheral.identifier }
+        lastSeen[peripheral.identifier] = nil
+        peripherals[peripheral.identifier] = nil
+
+        resetConnectionState()
+        if scanAfterDisconnect {
+            scanAfterDisconnect = false
+            startScan()
+        }
+    }
+    
     private func resetConnectionState() {
         connected = nil
         writeChar = nil
@@ -362,7 +480,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             addLog("Can't offer: the file is empty or unreadable")
             return
         }
-        guard ready, peerHello, session == nil, let own = ownKey, let pub = peerPub else { return }
+        guard ready, peerHello, session == nil, linkJob == nil, let own = ownKey, let pub = peerPub else { return }
 
         let id = GattClient.newSessionID()
         // [v2] derive the keys and the code as soon as the offer exists (section 9.3, 9.4)
@@ -580,6 +698,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         guard let s = session, s.weAreSender, s.id == sid else { return }
         cancelTimeout()
         session = nil
+        senderCode = nil
         linkJob = FileTransferClient.Job(sessionID: sid, weAreSender: true,
                                          fileName: s.fileName, fileSize: s.fileSize, sourceURL: offeredURL,
                                          keys: s.keys)
@@ -596,6 +715,12 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     private func handleError(_ object: [String: Any]) {
+        if (object["code"] as? String) == "GOODBYE" {
+            addLog("The phone stopped AirBridge. Disconnecting.")
+            cancelEverything(notifyPhone: false)
+            return
+        }
+
         cancelTimeout()
         session = nil
         incomingOffer = nil
@@ -642,21 +767,34 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             clearLink()
             return
         }
-
+        
+        linkStarted = true
+        
         let allowed = (locationManager.authorizationStatus == .authorizedAlways)
         wifiBusy = true
         progress = 0
         progressText = ""
 
+        let epoch = currentEpoch()
+
         joiner.join(ssid: ssid, password: password, locationAllowed: allowed) { [weak self] joined, _ in
             guard let self = self else { return }
             DispatchQueue.main.async { self.wifiBusy = false }
 
+            // Disconnect was pressed while joining: do not start a transfer, go back to the normal Wi-Fi.
+            guard self.currentEpoch() == epoch else {
+                self.addLog("Cancelled while joining the phone's Wi-Fi")
+                if joined { DispatchQueue.main.async { self.onPhoneWiFi = true }; self.scheduleRestore() }
+                return
+            }
+            
             guard joined else {
                 self.addLog("WIFI: could not join, transfer cancelled")
                 self.clearLink()
                 return
             }
+            
+            DispatchQueue.main.async { self.onPhoneWiFi = true }
 
             // Wi-Fi Direct sends the phone's address. The fallback hotspot does not: use the gateway.
             var host = hostFromPhone
@@ -674,12 +812,14 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
                 self.addLog(ok ? "TRANSFER OK: \(message)" : "TRANSFER FAILED: \(message)")
                 self.clearLink()
                 // Give the phone a moment to shut its network down, then go back to the normal Wi-Fi.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.restoreWiFi() }
+                self.scheduleRestore()
             }
         }
     }
 
     func restoreWiFi() {
+        onPhoneWiFi = false
+        transfer.cancel()
         wifiBusy = true
         joiner.restore { [weak self] _ in DispatchQueue.main.async { self?.wifiBusy = false } }
     }
@@ -696,6 +836,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 // MARK: - UI
 
 struct ContentView: View {
+    @State private var showCodeStep = false
     @StateObject private var client = GattClient()
 
     func pickFile() -> URL? {
@@ -718,6 +859,7 @@ struct ContentView: View {
                 Button("Stop scanning") { client.stopScan() }.disabled(!client.isScanning)
                 if client.connectedName != nil {
                     Button("Disconnect") { client.disconnect() }
+                        .disabled(client.linkActive)
                 }
             }
 
@@ -738,14 +880,26 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if !client.progressText.isEmpty {
-                    ProgressView(value: client.progress)
-                    Text(client.progressText).font(.system(.body, design: .monospaced))
+                if client.linkActive || !client.progressText.isEmpty {
+                    HStack {
+                        if client.progressText.isEmpty {
+                            ProgressView().scaleEffect(0.6)
+                            Text("Setting up the link...")
+                        } else {
+                            ProgressView(value: client.progress)
+                        }
+                        if client.linkActive {
+                            Button("Cancel") { client.cancelTransfer() }
+                        }
+                    }
+                    if !client.progressText.isEmpty {
+                        Text(client.progressText).font(.system(.body, design: .monospaced))
+                    }
                 }
 
                 HStack {
                     Button("Disconnect SoftAP & Restore Wi-Fi") { client.restoreWiFi() }
-                        .disabled(client.wifiBusy)
+                        .disabled(client.wifiBusy || client.linkActive)
                     if client.wifiBusy {
                         ProgressView().scaleEffect(0.5)
                     }
@@ -779,15 +933,48 @@ struct ContentView: View {
         }
         .padding()
         .frame(minWidth: 640, minHeight: 600)
+        // Dialog 1: the incoming file. Accept moves on to the code dialog; it does not accept yet.
         .alert(
             "Incoming file",
-            isPresented: Binding(get: { client.incomingOffer != nil }, set: { _ in }),
+            isPresented: Binding(get: { client.incomingOffer != nil && !showCodeStep }, set: { _ in }),
             presenting: client.incomingOffer
         ) { _ in
-            Button("Accept") { client.respond(accept: true) }
+            Button("Accept") { showCodeStep = true }
             Button("Decline", role: .cancel) { client.respond(accept: false) }
         } message: { offer in
-            Text("\(offer.peerName) wants to send\n\(offer.fileName) (\(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file)))\n\nSecurity code:  \(offer.code)\nAccept only if the phone shows the same code.")
+            Text("\(offer.peerName) wants to send\n\(offer.fileName) (\(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file)))")
+        }
+        // Dialog 2: the security code. This is the real accept or decline.
+        .background(
+            Color.clear.alert(
+                "Security code",
+                isPresented: Binding(get: { client.incomingOffer != nil && showCodeStep }, set: { _ in }),
+                presenting: client.incomingOffer
+            ) { _ in
+                Button("Accept") { showCodeStep = false; client.respond(accept: true) }
+                Button("Decline", role: .cancel) { showCodeStep = false; client.respond(accept: false) }
+            } message: { offer in
+                Text("\(offer.code)\n\nAccept only if the phone shows the same code.")
+            }
+        )
+        // Sender's code dialog: no buttons. It closes when senderCode becomes nil
+        // (phone accepted, declined, timed out, error, or disconnected).
+        .sheet(isPresented: Binding(get: { client.senderCode != nil }, set: { _ in })) {
+            VStack(spacing: 12) {
+                Text("SECURITY CODE").font(.headline)
+                Text(client.senderCode ?? "")
+                    .font(.system(size: 40, weight: .bold, design: .monospaced))
+                Text("The phone must show the same code.\nWaiting for the phone to accept or decline...")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                ProgressView()
+            }
+            .padding(32)
+            .frame(minWidth: 320)
+        }
+        // If the offer disappears (cancelled, expired, disconnected), go back to step 1 next time.
+        .onReceive(client.$incomingOffer) { offer in
+            if offer == nil { showCodeStep = false }
         }
     }
 }

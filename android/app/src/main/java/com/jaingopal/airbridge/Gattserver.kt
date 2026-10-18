@@ -54,7 +54,8 @@ class GattServer(
         fileName: String,
         fileSize: Long,
         keys: AirBridgeCrypto.SessionKeys
-    ) -> Unit
+    ) -> Unit,
+    private val onLinkCancelled: (sessionId: String) -> Unit
 ) {
     companion object {
         // Must match PROTOCOL.md and the Mac app exactly.
@@ -167,6 +168,10 @@ class GattServer(
 
     @SuppressLint("MissingPermission")
     fun start(ready: () -> Unit) {
+        if (stopping) {
+            onLog("Still stopping. Wait a second and press Start again.")
+            return
+        }
         if (server != null) {
             onLog("GATT server already running")
             ready()
@@ -209,15 +214,72 @@ class GattServer(
         onLog("Adding GATT service...")
     }
 
+    fun activeLinkSessionIds(): List<String> =
+        synchronized(conns) { conns.values.mapNotNull { it.linkSessionId } }
+
+    @Volatile private var stopping = false
+
     @SuppressLint("MissingPermission")
     fun stop() {
+        val s = server
+        if (s == null || stopping) {
+            onLog("GATT server is not running")
+            return
+        }
+        stopping = true
         handler.removeCallbacksAndMessages(null)
-        try { server?.close() } catch (_: Exception) {}
-        server = null
-        notifyChar = null
-        synchronized(conns) { conns.clear() }
-        onLog("GATT server stopped")
+
+        val all = synchronized(conns) { conns.values.toList() }
+        onLog("Stopping GATT server (${all.size} connection(s))")
+
+        all.forEach { c ->
+            synchronized(c) {
+                val hadSession = c.session != null
+                c.session = null
+                c.timeout = null
+                c.linkKeys = null
+                c.linkSessionId = null
+                if (hadSession) onOfferCancelled()
+                // Tell the Mac in our own protocol, so it does not depend on the Bluetooth stack.
+                if (c.subscribed) sendError(c, "", "GOODBYE", "The phone stopped AirBridge")
+            }
+        }
+
+        // Let the goodbye go out, then drop the link, then close the server.
+        handler.postDelayed({
+            all.forEach { c -> try { s.cancelConnection(c.device) } catch (_: Exception) {} }
+            synchronized(conns) { conns.clear() }
+            handler.postDelayed({
+                try { s.close() } catch (_: Exception) {}
+                if (server === s) { server = null; notifyChar = null }
+                stopping = false
+                onLog("GATT server stopped")
+            }, 300)
+        }, 800)
     }
+
+
+    /** Call when Bluetooth was switched off. Connections are gone and the server object is dead. */
+fun handleBluetoothOff() {
+    if (server == null && synchronized(conns) { conns.isEmpty() }) return   // already handled
+    stopping = false
+    handler.removeCallbacksAndMessages(null)
+    val all = synchronized(conns) { conns.values.toList().also { conns.clear() } }
+    all.forEach { c ->
+        synchronized(c) {
+            val session = c.session
+            c.session = null
+            c.timeout = null
+            c.linkKeys = null
+            c.linkSessionId = null
+            if (session != null) onOfferCancelled()
+        }
+    }
+    try { server?.close() } catch (_: Exception) {}
+    server = null          // so start() builds a fresh server when Bluetooth is back
+    notifyChar = null
+    onLog("Bluetooth turned off: all connections lost")
+}
 
     /** Drops a BLE connection after a short delay, so a just-sent error can still reach the Mac. */
     @SuppressLint("MissingPermission")
@@ -251,9 +313,14 @@ class GattServer(
                             val s = gone.session
                             cancelTimeout(gone)
                             gone.session = null
+                            val link = gone.linkSessionId
+                            if (link != null) onLog("Bluetooth lost while link $link is active (a running transfer continues over Wi-Fi)")
+                            gone.linkSessionId = null
                             gone.linkKeys = null
-                            if (s != null && !s.weAreSender) onOfferCancelled()   // close the prompt
-                            if (s != null) onLog("Offer \"${s.fileName}\" dropped because the Mac disconnected")
+                            if (s != null) {
+                                onOfferCancelled()   // close the prompt
+                                onLog("Offer \"${s.fileName}\" dropped because the Mac disconnected")
+                            }
                         }
                     }
                 }
@@ -436,6 +503,7 @@ class GattServer(
             conn.session = null
             if (s.weAreSender) {
                 onLog("DECLINED by ${conn.peerName} (reason: $reason): \"${s.fileName}\"")
+                onOfferCancelled()
             } else {
                 onLog("The sender cancelled the offer (reason: $reason)")
                 onOfferCancelled()    // close the prompt
@@ -446,12 +514,25 @@ class GattServer(
     private fun onError(conn: Conn, json: JSONObject) {
         val sid = json.optString("session_id")
         onLog("RX ERROR ${json.optString("code")}: ${json.optString("msg")}")
+
+        if (json.optString("code") == "CANCELLED") {
+            val cancelled = synchronized(conn) {
+                if (conn.linkSessionId == sid) {
+                    conn.linkSessionId = null
+                    conn.linkKeys = null
+                    sid
+                } else null
+            }
+            if (cancelled != null) onLinkCancelled(cancelled)
+            return
+        }
+
         synchronized(conn) {
             val s = conn.session
             if (s != null && s.id == sid) {
                 cancelTimeout(conn)
                 conn.session = null
-                if (!s.weAreSender) onOfferCancelled()
+                onOfferCancelled()
             }
         }
     }
@@ -605,6 +686,7 @@ class GattServer(
                             conn,
                             JSONObject().put("t", "reject").put("session_id", sessionId).put("reason", "timeout")
                         )
+                        onOfferCancelled()
                     } else {
                         onLog("The offer expired.")
                         onOfferCancelled()

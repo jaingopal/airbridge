@@ -48,6 +48,21 @@ final class FileTransferClient {
 
     /// One coder per connection (counters start at 0). Only used on `workQueue`.
     private var coder: AirBridgeCrypto.FrameCoder?
+    
+    private let lossLock = NSLock()
+    private var _linkLost = false
+    private var linkLost: Bool {
+        get { lossLock.lock(); defer { lossLock.unlock() }; return _linkLost }
+        set { lossLock.lock(); _linkLost = newValue; lossLock.unlock() }
+    }
+    private let sendLock = NSLock()
+
+    private func markLinkLost(_ reason: String) {
+        linkLost = true
+        onLog("TRANSFER: the link to the phone was lost (\(reason))")
+    }
+    
+    
 
     // MARK: - Public
 
@@ -69,13 +84,11 @@ final class FileTransferClient {
         }
     }
 
-    func cancel() {
-        connection?.cancel()
-    }
 
     // MARK: - The transfer
 
     private func runBlocking(host: String, port: UInt16, job: Job) throws -> String {
+        linkLost = false
         let id = try sessionBytes(job.sessionID)
 
         // Mac sends with k_data_m2p, receives with k_data_p2m (section 8.2).
@@ -224,6 +237,11 @@ final class FileTransferClient {
         if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
             tcp.connectionTimeout = 10
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = 5
+            tcp.keepaliveInterval = 2
+            tcp.keepaliveCount = 3
+            tcp.connectionDropTime = 5
         }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
         connection = conn
@@ -237,15 +255,39 @@ final class FileTransferClient {
             case .ready:
                 if !signalled { signalled = true; semaphore.signal() }
             case .failed(let error):
-                failure = "Connection failed: \(error)"
-                if !signalled { signalled = true; semaphore.signal() }
+                if !signalled {
+                    failure = "Connection failed: \(error)"
+                    signalled = true
+                    semaphore.signal()
+                } else {
+                    self?.markLinkLost("\(error)")
+                    conn.cancel()
+                }
             case .waiting(let error):
-                self?.onLog("TRANSFER: waiting to connect (\(error))")
+                if signalled {
+                    self?.markLinkLost("\(error)")      // was connected, now the path is gone
+                    conn.cancel()
+                } else {
+                    self?.onLog("TRANSFER: waiting to connect (\(error))")
+                }
             case .cancelled:
                 if !signalled { failure = "Connection cancelled"; signalled = true; semaphore.signal() }
             default:
                 break
             }
+        }
+
+        // If the Wi-Fi path disappears for more than 2 s, give up instead of waiting for a timeout.
+        var lossItem: DispatchWorkItem?
+        conn.viabilityUpdateHandler = { [weak self] viable in
+            lossItem?.cancel()
+            guard signalled, !viable else { return }
+            let item = DispatchWorkItem {
+                self?.markLinkLost("network path gone")
+                conn.cancel()
+            }
+            lossItem = item
+            self?.netQueue.asyncAfter(deadline: .now() + 2, execute: item)
         }
         conn.start(queue: netQueue)
 
@@ -259,16 +301,30 @@ final class FileTransferClient {
     // MARK: - Frames (encrypted)
 
     private func sendFrame(_ type: AirBridgeCrypto.FrameType, _ body: Data = Data()) throws {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        try sendFrameUnlocked(type, body)
+    }
+
+    private func sendFrameUnlocked(_ type: AirBridgeCrypto.FrameType, _ body: Data) throws {
         guard let coder = coder else { throw TransferError(message: "No session keys") }
         let frame: Data
-        do {
-            frame = try coder.encodeFrame(type: type, body: body)     // length || ciphertext || tag
-        } catch {
-            throw TransferError(message: "Could not encrypt a frame: \(error)")
-        }
+        do { frame = try coder.encodeFrame(type: type, body: body) }
+        catch { throw TransferError(message: "Could not encrypt a frame: \(error)") }
         try sendRaw(frame)
     }
 
+    func cancel() {
+        DispatchQueue.global().async {
+            // Say goodbye if we can get the send lock quickly, then close.
+            if self.coder != nil, self.sendLock.lock(before: Date().addingTimeInterval(1)) {
+                try? self.sendFrameUnlocked(.abort, Data("cancelled on the Mac".utf8))
+                self.sendLock.unlock()
+            }
+            self.connection?.cancel()
+        }
+    }
+    
     private func sendRaw(_ data: Data) throws {
         guard let conn = connection else { throw TransferError(message: "Not connected") }
         let semaphore = DispatchSemaphore(value: 0)
@@ -281,6 +337,7 @@ final class FileTransferClient {
             conn.cancel()
             throw TransferError(message: "Timed out while sending")
         }
+        if linkLost { throw TransferError(message: "Lost the connection to the phone (its Wi-Fi network went away)") }
         if let sendError = sendError { throw TransferError(message: "Send failed: \(sendError)") }
     }
 
@@ -301,6 +358,7 @@ final class FileTransferClient {
             conn.cancel()
             throw TransferError(message: "Timed out: nothing from the phone for \(Int(FileTransferClient.idleTimeout)) s")
         }
+        if linkLost { throw TransferError(message: "Lost the connection to the phone (its Wi-Fi network went away)") }
         if let receiveError = receiveError { throw TransferError(message: "Receive failed: \(receiveError)") }
         guard let data = result, data.count == count else {
             throw TransferError(message: complete ? "The phone closed the connection" : "Incomplete data from the phone")

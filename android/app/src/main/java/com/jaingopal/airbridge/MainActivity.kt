@@ -29,6 +29,7 @@ import androidx.appcompat.app.AlertDialog
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.util.Locale
+import android.bluetooth.BluetoothAdapter
 
 class MainActivity : AppCompatActivity() {
 
@@ -67,6 +68,24 @@ class MainActivity : AppCompatActivity() {
     // for hello sending 
     private fun startAll() { gattServer.start { bleAdvertiser.start() } }
     private fun stopAll()  { bleAdvertiser.stop(); gattServer.stop() }
+    private fun stopEverything() {
+        val sid = activeSessionId
+        tvLog.append("\nStop pressed (active link: ${sid ?: "none"})")
+        activeSessionId = null
+        offeredUri = null
+        dismissOfferPrompt()
+        tvProgress.text = ""
+        if (sid != null) gattServer.finishLink(sid)
+
+        // Say goodbye over TCP first; the hotspot is stopped only after that.
+        fileTransfer.abort("The phone stopped the transfer") {
+            runOnUiThread {
+                if (hotspot.isActive) hotspot.stop()
+                if (sid != null) tvLog.append("\nTransfer stopped")
+            }
+        }
+        stopAll()
+    }
 
     // for offer accept and reject 
     private var offerDialog: AlertDialog? = null
@@ -85,6 +104,33 @@ class MainActivity : AppCompatActivity() {
         if (activeSessionId == sessionId) activeSessionId = null
     }
 
+    private var bluetoothOffHandled = false
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> runOnUiThread {
+                    if (bluetoothOffHandled) return@runOnUiThread     // TURNING_OFF already did the work
+                    bluetoothOffHandled = true
+
+                    try { bleAdvertiser.stop() } catch (_: Exception) {}
+                    gattServer.handleBluetoothOff()
+                    dismissOfferPrompt()
+                    tvProgress.text = ""
+                    if (activeSessionId != null) {
+                        tvLog.append("\nBluetooth is off, but the transfer continues over Wi-Fi")
+                    }
+                    tvLog.append("\nBluetooth is off. Turn it on and press Start again.")
+                }
+                BluetoothAdapter.STATE_ON -> runOnUiThread {
+                    bluetoothOffHandled = false                        // ready for the next time it is switched off
+                    tvLog.append("\nBluetooth is on again. Press Start to advertise.")
+                }
+            }
+        }
+    }
+
     private fun startLinkFor(
         sessionId: String,
         weAreSender: Boolean,
@@ -93,6 +139,7 @@ class MainActivity : AppCompatActivity() {
         keys: AirBridgeCrypto.SessionKeys          // [v2] new
     ) {
         runOnUiThread {
+            if (weAreSender) dismissOfferPrompt() 
             tvLog.append("\nStarting the link for the transfer...")
             tvProgress.text = ""
 
@@ -141,6 +188,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelLinkFromMac(sessionId: String) {
+    if (activeSessionId != sessionId) return
+    tvLog.append("\nThe Mac cancelled the transfer")
+    activeSessionId = null
+    offeredUri = null
+    tvProgress.text = ""
+    // abort() closes the TCP port; onFinished is not called, so stop the hotspot here.
+    fileTransfer.abort("The Mac cancelled") {
+        runOnUiThread { if (hotspot.isActive) hotspot.stop() }
+    }
+}
+
     private val gattServer by lazy {
         GattServer(
             context = this,
@@ -153,8 +212,36 @@ class MainActivity : AppCompatActivity() {
             // [v2] the session keys are now passed in
             onLinkNeeded = { sessionId, weAreSender, fileName, fileSize, keys ->
                 startLinkFor(sessionId, weAreSender, fileName, fileSize, keys)
-            }
+            },
+            onLinkCancelled = { sid -> runOnUiThread { cancelLinkFromMac(sid) } }
         )
+    }
+
+    private fun showSecurityCode(sessionId: String, peerName: String, code: String){
+        runOnUiThread {
+            offerDialog?.dismiss()
+            offerDialog = AlertDialog.Builder(this)
+                .setTitle("SECURITY CODE")
+                .setMessage(
+                    "$code\n\n" +
+                        "Accept only if the $peerName screen shows the same code."
+                )
+                .setCancelable(false)
+                .setPositiveButton("Accept") { _, _ -> gattServer.respond(sessionId, true) }
+                .setNegativeButton("Decline") { _, _ -> gattServer.respond(sessionId, false) }
+                .show()
+        }
+    }
+
+    private fun showSenderCode(code: String) {
+        runOnUiThread {
+            offerDialog?.dismiss()
+            offerDialog = AlertDialog.Builder(this)
+                .setTitle("SECURITY CODE")
+                .setMessage("$code\n\nThe Mac must show the same code.\nWaiting for the Mac to accept or decline...")
+                .setCancelable(false)
+                .show()
+        }
     }
 
     private fun showOfferPrompt(sessionId: String, peerName: String, fileName: String, size: Long, code: String) {
@@ -163,12 +250,10 @@ class MainActivity : AppCompatActivity() {
             offerDialog = AlertDialog.Builder(this)
                 .setTitle("Incoming file")
                 .setMessage(
-                    "$peerName wants to send\n$fileName (${Formatter.formatFileSize(this, size)})\n\n" +
-                        "Security code:  $code\n\n" +
-                        "Accept only if the $peerName screen shows the same code."
+                    "$peerName wants to send\n$fileName (${Formatter.formatFileSize(this, size)})\n\n"
                 )
                 .setCancelable(false)
-                .setPositiveButton("Accept") { _, _ -> gattServer.respond(sessionId, true) }
+                .setPositiveButton("Accept") { _, _ -> showSecurityCode(sessionId, peerName, code) }
                 .setNegativeButton("Decline") { _, _ -> gattServer.respond(sessionId, false) }
                 .show()
         }
@@ -280,6 +365,9 @@ class MainActivity : AppCompatActivity() {
             IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION)
         )
 
+        //Register Bluetooth state monitor
+        registerReceiver(bluetoothStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+
         // This button is only the manual hotspot test (no session involved), so no finishLink here.
         btnToggle.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -307,7 +395,7 @@ class MainActivity : AppCompatActivity() {
             if (hasAdvPermissions()) startAll()
             else advPermissionLauncher.launch(advPermissions)
         }
-        findViewById<Button>(R.id.btnStopScan).setOnClickListener { stopAll() }
+        findViewById<Button>(R.id.btnStopScan).setOnClickListener { stopEverything() }
 
         findViewById<Button>(R.id.btnOffer).setOnClickListener {
             pickFile.launch(arrayOf("*/*"))
@@ -323,6 +411,7 @@ class MainActivity : AppCompatActivity() {
             p2pChannel = null
         }
         fileTransfer.stop()
+        unregisterReceiver(bluetoothStateReceiver)
         stopAll()
         super.onDestroy()
     }
@@ -630,6 +719,8 @@ class MainActivity : AppCompatActivity() {
         tvBand.text = "Band: Stopped"
     }
 
+
+
     //file transfer 
     private val tvProgress: TextView by lazy { findViewById(R.id.tvProgress) }
     private var offeredUri: Uri? = null      // the file the user picked, while the phone is the sender
@@ -690,7 +781,9 @@ class MainActivity : AppCompatActivity() {
             tvLog.append("\nCould not start the offer")
             return@registerForActivityResult
         }
-        tvProgress.text = "Security code:  ${started.code}\nThe Mac must show the same code."
+
+        showSenderCode(started.code)
+
         tvLog.append("\nSecurity code for this offer: ${started.code}")
     }
 

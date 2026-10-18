@@ -97,6 +97,7 @@ class FileTransfer(
     @Volatile private var generation = 0
     private var server: ServerSocket? = null
     @Volatile private var client: Socket? = null
+    @Volatile private var activeLink: Link? = null
 
     // ------------------------------------------------------------------ start / stop
 
@@ -126,6 +127,7 @@ class FileTransfer(
         try { server?.close() } catch (_: Exception) {}
         client = null
         server = null
+        activeLink = null
     }
 
     private fun finish(gen: Int, sessionId: String, ok: Boolean, message: String) {
@@ -142,6 +144,7 @@ class FileTransfer(
         try {
             onLog("TCP: waiting for the Mac on port ${server.localPort}...")
             val link = acceptAuthenticated(server, exp)
+            activeLink = link
             onLog("TCP: Mac authenticated from ${link.socket.inetAddress.hostAddress}")
 
             message = if (exp.weAreSender) sendFile(exp, link) else receiveFile(exp, link)
@@ -359,21 +362,18 @@ class FileTransfer(
     // ------------------------------------------------------------------ frames (encrypted)
 
     private fun writeFrame(
-        out: DataOutputStream,
-        coder: AirBridgeCrypto.FrameCoder,
-        type: Int,
-        body: ByteArray,
-        off: Int = 0,
-        len: Int = body.size
+        out: DataOutputStream, coder: AirBridgeCrypto.FrameCoder, type: Int,
+        body: ByteArray, off: Int = 0, len: Int = body.size
     ) {
         val plain = ByteArray(1 + len)
         plain[0] = type.toByte()
         System.arraycopy(body, off, plain, 1, len)
-
-        val lengthBytes = ByteBuffer.allocate(4).putInt(plain.size + AirBridgeCrypto.TAG_BYTES).array()
-        val sealed = coder.seal(plain, lengthBytes)      // the length bytes are the AAD
-        out.write(lengthBytes)
-        out.write(sealed)
+        synchronized(out) {
+            val lengthBytes = ByteBuffer.allocate(4).putInt(plain.size + AirBridgeCrypto.TAG_BYTES).array()
+            val sealed = coder.seal(plain, lengthBytes)
+            out.write(lengthBytes)
+            out.write(sealed)
+        }
     }
 
     private fun readFrame(input: DataInputStream, coder: AirBridgeCrypto.FrameCoder): Pair<Int, ByteArray> {
@@ -448,4 +448,28 @@ class FileTransfer(
             return if (seconds > 0) done / seconds else 0.0
         }
     }
+
+    fun abort(reason: String, done: () -> Unit = {}) {
+    val link = activeLink
+    generation++                              // the worker's own onFinished must not fire
+    if (link == null) { closeQuietly(); done(); return }
+
+    Thread {
+        // If the write blocks (Mac not reading), closing the socket after 1.5 s unblocks it.
+        val watchdog = Thread {
+            try { Thread.sleep(1500); closeQuietly() } catch (_: InterruptedException) {}
+        }.apply { isDaemon = true; start() }
+        try {
+            synchronized(link.output) {
+                writeFrame(link.output, link.coder, TYPE_ABORT, reason.toByteArray())
+                link.output.flush()
+            }
+        } catch (_: Exception) {
+        }
+        watchdog.interrupt()
+        try { Thread.sleep(300) } catch (_: InterruptedException) {}   // let the frame leave before the network goes
+        closeQuietly()
+        done()
+    }.apply { isDaemon = true }.start()
+}
 }
