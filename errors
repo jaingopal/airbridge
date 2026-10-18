@@ -1,8 +1,21 @@
-1. what is static let shared = GattClient() 
-2. what is private static let scanOn: TimeInterval = 3
-private static let scanOffIdle: TimeInterval = 7          // not connected: 3 s on, 7 s off
-private static let scanOffConnected: TimeInterval = 27    // connected: 3 s on, 27 s off
-3. and when i am active on the app or on specialy click on the menu bar icon it should actively scan 
-4. and what is this what to do in this Scanning buttons: .disabled(client.isScanning) on Start, and .disabled(!client.isScanning) on Stop. Also remove .disabled(client.connectedName != nil) from Start
-5. LSUIElement is changing to Application is agent (UIElement) (automatically)
-6. what should be the product name of the target one and where is Tick the extension in the Target Membership of FinderBridge.swift
+1. which ones to take and which ones to not 
+
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.systemAsleep = true; self?.applyScanPolicy() }
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.systemAsleep = false; self?.applyScanPolicy() }
+        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.displayAsleep = true; self?.applyScanPolicy() }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.displayAsleep = false; self?.applyScanPolicy() }
+        
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshUIActive() }
+        nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshUIActive() } }
+        nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshUIActive() }
+        nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshUIActive() } }

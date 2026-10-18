@@ -171,13 +171,6 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     private var pendingConnectID: UUID?
     private var connectTimeoutItem: DispatchWorkItem?
-    private var scanTimer: Timer?
-    private var scanRadioOn = false
-    private var systemAsleep = false
-    private var displayAsleep = false
-    private static let scanOn: TimeInterval = 3
-    private static let scanOffIdle: TimeInterval = 7          // not connected: 3 s on, 7 s off
-    private static let scanOffConnected: TimeInterval = 27    // connected: 3 s on, 27 s off
 
     override init() {
         super.init()
@@ -196,6 +189,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
                 )
             }
         }
+        
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.systemAsleep = true; self?.applyScanPolicy() }
@@ -207,14 +201,104 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             self?.displayAsleep = false; self?.applyScanPolicy() }
         
         let nc = NotificationCenter.default
-        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refreshUIActive() }
-        nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshUIActive() } }
-        nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refreshUIActive() }
-        nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshUIActive() } }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.refreshUIActive() }   // look at the final state, not the transition
+            }
+        }
+    }
+    
+    // MARK: Scanning: only while the user is looking at the window or the menu
+
+    private var scanTimer: Timer?
+    private var scanRadioOn = false
+    private var scanResumedAt = Date.distantPast
+    private var systemAsleep = false
+    private var displayAsleep = false
+    private var uiActive = false {
+        didSet { if uiActive != oldValue { applyScanPolicy() } }
+    }
+
+    /// "In use" = one of our windows is the key window (main window, menu pop-up, offer panel).
+    private func refreshUIActive() { uiActive = NSApp.keyWindow != nil }
+
+    func startScan() { setScanning(true) }
+    func stopScan()  { setScanning(false) }
+
+    func setScanning(_ on: Bool) {
+        if !on && linkActive {
+            addLog("A transfer is running. Cancel it before turning scanning off.")
+            objectWillChange.send()                 // makes the switch snap back
+            return
+        }
+        if isScanning != on {
+            isScanning = on
+            UserDefaults.standard.set(on, forKey: "scan_enabled")
+            addLog(on ? "Scanning on" : "Scanning off")
+            if !on {
+                // Stopping the scan also leaves the phone.
+                if connected != nil { cancelEverything(notifyPhone: true, resumeScanning: false) }
+                phones.removeAll()
+                lastSeen.removeAll()
+                peripherals = peripherals.filter { $0.key == connectedID || $0.key == connectingID }
+            }
+        }
+        applyScanPolicy()
+    }
+
+    private var scanAllowed: Bool {
+        isScanning && uiActive && central.state == .poweredOn && !systemAsleep && !displayAsleep
+    }
+
+    func applyScanPolicy() {
+        scanTimer?.invalidate(); scanTimer = nil
+        guard scanAllowed else { stopRadioScan(); return }
+        startRadioScan()
+        scheduleScanTimer(after: 2) { [weak self] in self?.activeTick() }
+    }
+
+    func scanNow() { applyScanPolicy() }
+
+    /// Every 2 s while scanning: drop phones that stopped advertising.
+    private func activeTick() {
+        guard scanAllowed else { stopRadioScan(); return }
+        prunePhones()
+        scheduleScanTimer(after: 2) { [weak self] in self?.activeTick() }
+    }
+
+    private func startRadioScan() {
+        guard !scanRadioOn else { return }
+        scanResumedAt = Date()
+        central.scanForPeripherals(withServices: [GattClient.serviceUUID],
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        scanRadioOn = true
+    }
+
+    private func stopRadioScan() {
+        if scanRadioOn { central.stopScan(); scanRadioOn = false }
+    }
+
+    private func scheduleScanTimer(after seconds: TimeInterval, _ block: @escaping () -> Void) {
+        let t = Timer(timeInterval: seconds, repeats: false) { _ in block() }
+        t.tolerance = 0.5
+        RunLoop.main.add(t, forMode: .common)
+        scanTimer = t
+    }
+
+    private func prunePhones() {
+        let now = Date()
+        phones.removeAll { p in
+            if p.id == connectedID || p.id == connectingID { return false }
+            // Entries left over from before the scan paused get a fresh 8 s to show up again.
+            let seen = max(lastSeen[p.id] ?? Date.distantPast, scanResumedAt)
+            return now.timeIntervalSince(seen) > 8
+        }
+        for id in Array(peripherals.keys)
+        where id != connectedID && id != connectingID && !phones.contains(where: { $0.id == id }) {
+            peripherals[id] = nil
+            lastSeen[id] = nil
+        }
     }
     
     static let shared = GattClient()
@@ -289,94 +373,8 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         applyScanPolicy()
     }
 
-    func startScan() { setScanning(true) }
-    func stopScan()  { setScanning(false) }
     
-    func setScanning(_ on: Bool) {
-        if isScanning != on {
-            isScanning = on
-            UserDefaults.standard.set(on, forKey: "scan_enabled")
-            addLog(on ? "Scanning on" : "Scanning off")
-            if !on {
-                phones.removeAll(); lastSeen.removeAll()
-                peripherals = peripherals.filter { $0.key == connectedID || $0.key == connectingID }
-            }
-        }
-        applyScanPolicy()
-    }
 
-    private var scanAllowed: Bool {
-        isScanning && central.state == .poweredOn && !systemAsleep && !displayAsleep
-    }
-
-    func applyScanPolicy() {
-        scanTimer?.invalidate(); scanTimer = nil
-        guard scanAllowed else { stopRadioScan(); return }
-        if uiActive {
-            // The user is looking at the window or the menu: scan continuously.
-            startRadioScan()
-            scheduleScanTimer(after: 4) { [weak self] in self?.activeTick() }
-        } else {
-            beginScanWindow()          // the battery-saving 3 s / 7 s cycle
-        }
-    }
-
-    private func startRadioScan() {
-        guard !scanRadioOn else { return }
-        central.scanForPeripherals(withServices: [GattClient.serviceUUID],
-                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
-        scanRadioOn = true
-    }
-
-    /// While the user is looking: every 4 s, drop phones that disappeared (not seen for 12 s).
-    private func activeTick() {
-        guard scanAllowed, uiActive else { return }
-        prunePhones(limit: 12)
-        scheduleScanTimer(after: 4) { [weak self] in self?.activeTick() }
-    }
-
-
-    /// Called when the menu opens: look right away instead of waiting for the next window.
-    func scanNow() { if scanAllowed { scanTimer?.invalidate(); beginScanWindow() } }
-
-    private func beginScanWindow() {
-        guard scanAllowed else { stopRadioScan(); return }
-        startRadioScan()
-        scheduleScanTimer(after: GattClient.scanOn) { [weak self] in self?.endScanWindow() }
-    }
-
-    private func endScanWindow() {
-        stopRadioScan()
-        prunePhones()
-        let off = (connected == nil) ? GattClient.scanOffIdle : GattClient.scanOffConnected
-        scheduleScanTimer(after: off) { [weak self] in self?.beginScanWindow() }
-    }
-
-    private func stopRadioScan() {
-        if scanRadioOn { central.stopScan(); scanRadioOn = false }
-    }
-
-    private func scheduleScanTimer(after seconds: TimeInterval, _ block: @escaping () -> Void) {
-        let t = Timer(timeInterval: seconds, repeats: false) { _ in block() }
-        t.tolerance = max(0.5, seconds * 0.2)        // lets macOS group our wake-ups with others
-        RunLoop.main.add(t, forMode: .common)
-        scanTimer = t
-    }
-
-    private func prunePhones(limit: TimeInterval? = nil) {
-        let cycle = GattClient.scanOn + (connected == nil ? GattClient.scanOffIdle : GattClient.scanOffConnected)
-        let limit = limit ?? cycle * 2.5
-        let now = Date()
-        phones.removeAll { p in
-            if p.id == connectedID || p.id == connectingID { return false }
-            guard let seen = lastSeen[p.id] else { return true }
-            return now.timeIntervalSince(seen) > limit
-        }
-        for id in Array(peripherals.keys)
-        where id != connectedID && id != connectingID && !phones.contains(where: { $0.id == id }) {
-            peripherals[id] = nil; lastSeen[id] = nil
-        }
-    }
     
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let now = Date()
@@ -456,9 +454,9 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     /// Cancels the offer, the Wi-Fi join, the transfer and the dialogs, then disconnects.
     /// notifyPhone = false when the phone told us it is stopping (nothing to tell it).
-    func cancelEverything(notifyPhone: Bool) {
-        addLog("Disconnect: cancelling everything")
-        scanAfterDisconnect = true
+    func cancelEverything(notifyPhone: Bool, resumeScanning: Bool = true) {
+        addLog("Cancelling everything")
+        scanAfterDisconnect = resumeScanning
         bumpEpoch()                              // a Wi-Fi join still in progress will see this and stop
 
         // 1. A pending offer (we sent it, or we are showing it): tell the phone it is cancelled.
@@ -1019,13 +1017,6 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         if let p = connected { central.cancelPeripheralConnection(p) }
     }
 
-    //active ui so actively scan
-    private var uiActive = false {
-        didSet { if uiActive != oldValue { applyScanPolicy() } }
-    }
-    private func refreshUIActive() {
-        uiActive = NSApp.isActive || NSApp.keyWindow != nil
-    }
     
 }
 
@@ -1051,7 +1042,7 @@ struct ContentView: View {
                 Button("1. Allow Location (For Wi-Fi)") { client.requestLocation() }
                 Spacer()
                 Button("Start scanning") { client.startScan() }.disabled(client.isScanning)
-                Button("Stop scanning") { client.stopScan() }.disabled(!client.isScanning)
+                Button("Stop scanning") { client.stopScan() }.disabled(!client.isScanning || client.linkActive)
                 if client.connectedName != nil {
                     Button("Disconnect") { client.disconnect() }
                         .disabled(client.linkActive)
@@ -1108,8 +1099,10 @@ struct ContentView: View {
                     Text(String(phone.id.uuidString.prefix(8))).foregroundStyle(.secondary)
                     Spacer()
                     if phone.rssi != 0 { Text("\(phone.rssi) dBm").foregroundStyle(.secondary) }
-                    Button(isConnected ? "Connected" : "Connect") { client.connect(phone.id) }
-                        .disabled(isConnected || client.linkActive)
+                    Button(isConnected ? "Disconnect" : "Connect") {
+                        if isConnected { client.disconnect() } else { client.connect(phone.id) }
+                    }
+                    .disabled(client.linkActive)
                 }
             }
             .frame(height: 100)
