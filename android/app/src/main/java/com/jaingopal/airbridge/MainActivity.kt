@@ -65,43 +65,67 @@ class MainActivity : AppCompatActivity() {
             }.joinToString("\n")
 
     // for hello sending 
-   private fun startAll() { gattServer.start { bleAdvertiser.start() } }
-   private fun stopAll()  { bleAdvertiser.stop(); gattServer.stop() }
+    private fun startAll() { gattServer.start { bleAdvertiser.start() } }
+    private fun stopAll()  { bleAdvertiser.stop(); gattServer.stop() }
 
-   // for offer accept and reject 
-   private var offerDialog: AlertDialog? = null
+    // for offer accept and reject 
+    private var offerDialog: AlertDialog? = null
+
+    // [v2] The session whose link/transfer is running now. Used to forget its keys afterwards.
+    @Volatile private var activeSessionId: String? = null
 
     private val hotspot by lazy {
         Hotspot(this).also { it.onLog = { msg -> runOnUiThread { tvLog.append("\n$msg") } } }
     }
 
-   private fun startLinkFor(sessionId: String, weAreSender: Boolean, fileName: String, fileSize: Long) {
+    /** [v2] Tells the Mac the link failed and forgets the session keys. */
+    private fun failLink(sessionId: String, message: String) {
+        gattServer.sendLinkError(sessionId, message)
+        gattServer.finishLink(sessionId)
+        if (activeSessionId == sessionId) activeSessionId = null
+    }
+
+    private fun startLinkFor(
+        sessionId: String,
+        weAreSender: Boolean,
+        fileName: String,
+        fileSize: Long,
+        keys: AirBridgeCrypto.SessionKeys          // [v2] new
+    ) {
         runOnUiThread {
             tvLog.append("\nStarting the link for the transfer...")
             tvProgress.text = ""
 
             if (!hotspot.hasPermission()) {
-                gattServer.sendLinkError(sessionId, "The phone is missing the Wi-Fi permission")
+                failLink(sessionId, "The phone is missing the Wi-Fi permission")
                 return@runOnUiThread
             }
             if (weAreSender && offeredUri == null) {
-                gattServer.sendLinkError(sessionId, "No file is selected on the phone")
+                failLink(sessionId, "No file is selected on the phone")
                 return@runOnUiThread
             }
             if (hotspot.isActive) hotspot.stop()
 
+            activeSessionId = sessionId
+
             // Open the listening port BEFORE the Mac can possibly connect.
+            // [v2] FileTransfer gets the session keys so it can build its FrameCoder.
             val port = fileTransfer.start(
-                FileTransfer.Expected(sessionId, weAreSender, fileName, fileSize, if (weAreSender) offeredUri else null)
+                FileTransfer.Expected(
+                    sessionId, weAreSender, fileName, fileSize,
+                    if (weAreSender) offeredUri else null,
+                    keys
+                )
             )
             if (port < 0) {
-                gattServer.sendLinkError(sessionId, "The phone could not open a port")
+                failLink(sessionId, "The phone could not open a port")
                 return@runOnUiThread
             }
 
             hotspot.start { result ->
                 result.onSuccess { info ->
                     tvLog.append("\nHotspot ready: ${info.ssid} (${info.band}), port $port")
+                    // [v2] GattServer seals these details before sending them over Bluetooth.
                     gattServer.sendHotspot(sessionId, info.ssid, info.password, info.host, port)
                 }
                 result.onFailure { e ->
@@ -111,7 +135,7 @@ class MainActivity : AppCompatActivity() {
                         openWifiSettings()
                     }
                     fileTransfer.stop()
-                    gattServer.sendLinkError(sessionId, e.message ?: "Hotspot failed")
+                    failLink(sessionId, e.message ?: "Hotspot failed")
                 }
             }
         }
@@ -121,20 +145,28 @@ class MainActivity : AppCompatActivity() {
         GattServer(
             context = this,
             onLog = { msg -> runOnUiThread { tvLog.append("\n$msg") } },
-            onIncomingOffer = { sessionId, peerName, fileName, size -> showOfferPrompt(sessionId, peerName, fileName, size) },
+            // [v2] the verification code is now passed in
+            onIncomingOffer = { sessionId, peerName, fileName, size, code ->
+                showOfferPrompt(sessionId, peerName, fileName, size, code)
+            },
             onOfferCancelled = { dismissOfferPrompt() },
-            onLinkNeeded = { sessionId, weAreSender, fileName, fileSize ->      // <-- new
-                startLinkFor(sessionId, weAreSender, fileName, fileSize)
+            // [v2] the session keys are now passed in
+            onLinkNeeded = { sessionId, weAreSender, fileName, fileSize, keys ->
+                startLinkFor(sessionId, weAreSender, fileName, fileSize, keys)
             }
         )
     }
 
-    private fun showOfferPrompt(sessionId: String, peerName: String, fileName: String, size: Long) {
+    private fun showOfferPrompt(sessionId: String, peerName: String, fileName: String, size: Long, code: String) {
         runOnUiThread {
             offerDialog?.dismiss()
             offerDialog = AlertDialog.Builder(this)
                 .setTitle("Incoming file")
-                .setMessage("$peerName wants to send\n$fileName (${Formatter.formatFileSize(this, size)})")
+                .setMessage(
+                    "$peerName wants to send\n$fileName (${Formatter.formatFileSize(this, size)})\n\n" +
+                        "Security code:  $code\n\n" +
+                        "Accept only if the $peerName screen shows the same code."
+                )
                 .setCancelable(false)
                 .setPositiveButton("Accept") { _, _ -> gattServer.respond(sessionId, true) }
                 .setNegativeButton("Decline") { _, _ -> gattServer.respond(sessionId, false) }
@@ -248,6 +280,7 @@ class MainActivity : AppCompatActivity() {
             IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION)
         )
 
+        // This button is only the manual hotspot test (no session involved), so no finishLink here.
         btnToggle.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 if (!isHotspotOn) {
@@ -619,6 +652,9 @@ class MainActivity : AppCompatActivity() {
                     tvLog.append("\n${if (success) "TRANSFER OK" else "TRANSFER FAILED"}: $message")
                     hotspot.stop()          // shut the network down, so the Mac can go back to its own Wi-Fi
                     offeredUri = null
+                    // [v2] forget the session keys now that the transfer is over
+                    activeSessionId?.let { gattServer.finishLink(it) }
+                    activeSessionId = null
                 }
             }
         )
@@ -646,7 +682,16 @@ class MainActivity : AppCompatActivity() {
             return@registerForActivityResult
         }
         offeredUri = uri
-        gattServer.offer(name, size)        // real name and real size now
+
+        // [v2] offer() now returns the verification code to show on the sender's screen.
+        val started = gattServer.offer(name, size)
+        if (started == null) {
+            offeredUri = null
+            tvLog.append("\nCould not start the offer")
+            return@registerForActivityResult
+        }
+        tvProgress.text = "Security code:  ${started.code}\nThe Mac must show the same code."
+        tvLog.append("\nSecurity code for this offer: ${started.code}")
     }
 
     // ─── Common helpers ───────────────────────────────────────────────────────

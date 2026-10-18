@@ -80,6 +80,7 @@ struct IncomingOffer: Identifiable {
     let peerName: String
     let fileName: String
     let fileSize: Int64
+    let code: String            // [v2] 6-digit verification code, like "308 834"
 }
 
 private struct Session {
@@ -87,6 +88,7 @@ private struct Session {
     let weAreSender: Bool
     let fileName: String
     let fileSize: Int64
+    let keys: AirBridgeCrypto.SessionKeys      // [v2]
 }
 
 // MARK: - BLE & Wi-Fi Client
@@ -97,7 +99,9 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     static let writeUUID   = CBUUID(string: "FC77AB21-A670-445B-A584-5F7B4687145D")  // Control In
     static let notifyUUID  = CBUUID(string: "7A0783EE-0089-4B4D-889A-BBA43330B3E4")  // Control Out
 
-    static let forceSmallChunks = true
+    // [TEST] true = force tiny 18-byte chunks. The sealed "hotspot" message is ~250 bytes,
+    // so false is much quicker. Set to true only to exercise chunking.
+    static let forceSmallChunks = false
     static let offerTimeout: Double = 30
     static let receiverExpiry: Double = 45
 
@@ -110,6 +114,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     @Published var peerHello = false
     @Published var incomingOffer: IncomingOffer?
     @Published var wifiBusy = false
+    @Published var senderCode: String?          // [v2] code shown while WE are the sender
 
     // BLE Properties
     private var central: CBCentralManager!
@@ -126,12 +131,16 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private var session: Session?
     private var timeoutItem: DispatchWorkItem?
 
+    // [v2] Keys for THIS BLE connection (PROTOCOL.md section 9.2)
+    private var ownKey: AirBridgeCrypto.EphemeralKey?
+    private var peerPub: Data?
+
     // Wi-Fi Properties
     private let locationManager = CLLocationManager()
     private let joiner = WiFiJoiner()
     private var previousSSID: String?
     private var tcpConnection: NWConnection?
-    
+
     // File transfer
     private let transfer = FileTransferClient()
     private var linkJob: FileTransferClient.Job?
@@ -174,12 +183,26 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
 
+    /// [v2] 32 lowercase hex characters.
+    private func isValidSessionID(_ s: String) -> Bool {
+        s.utf8.count == 32 && s.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+
     private func sizeText(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
+    /// Forgets the link job (and the code on the sender's screen). Safe to call from any thread.
+    private func clearLink() {
+        let work = {
+            self.linkJob = nil
+            self.senderCode = nil
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
     // MARK: Location (For macOS Wi-Fi Scanning)
-    
+
     func requestLocation() {
         locationManager.requestWhenInUseAuthorization()
         addLog("Location requested (needed to scan Wi-Fi SSIDs)")
@@ -261,10 +284,20 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         if let p = connected { central.cancelPeripheralConnection(p) }
     }
 
+    /// Drops the BLE connection after a short delay, so a just-sent error can still reach the phone.
+    private func disconnectSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.disconnect() }
+    }
+
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         let name = phones.first(where: { $0.id == peripheral.identifier })?.name ?? peripheral.name ?? "phone"
         peerName = name
         connectedName = name
+
+        // [v2] A NEW ephemeral P-256 key pair for every BLE connection.
+        ownKey = AirBridgeCrypto.EphemeralKey.generate()
+        peerPub = nil
+
         addLog("Connected to \(name). Looking for AirBridge service...")
         peripheral.discoverServices([GattClient.serviceUUID])
     }
@@ -290,9 +323,12 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         cancelTimeout()
         session = nil
         incomingOffer = nil
+        senderCode = nil
         connectedName = nil
         ready = false
         peerHello = false
+        ownKey = nil          // [v2] keys die with the connection
+        peerPub = nil
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -326,33 +362,44 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             addLog("Can't offer: the file is empty or unreadable")
             return
         }
-        guard ready, peerHello, session == nil else { return }
+        guard ready, peerHello, session == nil, let own = ownKey, let pub = peerPub else { return }
+
+        let id = GattClient.newSessionID()
+        // [v2] derive the keys and the code as soon as the offer exists (section 9.3, 9.4)
+        let keys: AirBridgeCrypto.SessionKeys
+        do {
+            keys = try AirBridgeCrypto.deriveSession(sessionId: id, own: own, peerPublic: pub, weAreMac: true)
+        } catch {
+            addLog("Key derivation failed: \(error)")
+            return
+        }
 
         offeredURL = url
-        let id = GattClient.newSessionID()
-        session = Session(id: id, weAreSender: true, fileName: url.lastPathComponent, fileSize: size)
+        session = Session(id: id, weAreSender: true, fileName: url.lastPathComponent, fileSize: size, keys: keys)
+        senderCode = keys.code
         armTimeout(sessionID: id, seconds: GattClient.offerTimeout, weAreSender: true)
-        addLog("TX OFFER: \"\(url.lastPathComponent)\" (\(sizeText(size))). Waiting 30s...")
+        addLog("TX OFFER: \"\(url.lastPathComponent)\" (\(sizeText(size))), code \(keys.code). Waiting 30s...")
         sendJSON(["t": "offer", "session_id": id, "file_name": url.lastPathComponent, "file_size": size])
     }
-    
+
     func respond(accept: Bool) {
         guard let offer = incomingOffer, let s = session, s.id == offer.id, !s.weAreSender else { return }
         cancelTimeout()
         session = nil
         incomingOffer = nil
-        
+
         if accept && !canWriteToDownloads() {
             addLog("Can't save into Downloads. Allow it in System Settings > Privacy & Security > Files & Folders, then ask the phone to send again.")
             sendJSON(["t": "reject", "session_id": s.id, "reason": "cannot_save"])
             return
         }
-        
+
         if accept {
             sendJSON(["t": "accept", "session_id": s.id])
             addLog("ACCEPTED \"\(s.fileName)\". Waiting for Hotspot credentials...")
             linkJob = FileTransferClient.Job(sessionID: s.id, weAreSender: false,
-                                             fileName: s.fileName, fileSize: s.fileSize, sourceURL: nil)
+                                             fileName: s.fileName, fileSize: s.fileSize, sourceURL: nil,
+                                             keys: s.keys)
             armLinkTimeout()
         } else {
             sendJSON(["t": "reject", "session_id": s.id, "reason": "declined"])
@@ -366,6 +413,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             guard let self = self, let s = self.session, s.id == sessionID else { return }
             self.session = nil
             if weAreSender {
+                self.senderCode = nil
                 self.sendJSON(["t": "reject", "session_id": sessionID, "reason": "timeout"])
             } else {
                 self.incomingOffer = nil
@@ -384,13 +432,18 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     // MARK: BLE Sending
 
     func sendHello() {
-        var fakePub = Data((0..<65).map { UInt8($0) })
-        fakePub[0] = 0x04
+        guard let key = ownKey else { return }
         sendJSON([
-            "t": "hello", "v": 1, "device_id": deviceID,
+            "t": "hello",
+            "device_id": deviceID,
             "name": Host.current().localizedName ?? "Mac",
-            "platform": "macos", "pub": fakePub.base64EncodedString()
+            "platform": "macos",
+            "pub": key.publicBytes.base64EncodedString()
         ])
+    }
+
+    private func sendError(_ sessionID: String, code: String, msg: String) {
+        sendJSON(["t": "error", "session_id": sessionID, "code": code, "msg": msg])
     }
 
     private func sendJSON(_ object: [String: Any]) {
@@ -442,8 +495,31 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     private func handleHello(_ object: [String: Any], size: Int, chunkCount: Int) {
+        
+
+        // 2. The public key must be a valid P-256 point (section 9.2).
+        guard let b64 = object["pub"] as? String,
+              let pub = Data(base64Encoded: b64),
+              AirBridgeCrypto.isValidPublicKey(pub) else {
+            addLog("RX HELLO with an invalid public key. Disconnecting.")
+            sendError("", code: "BAD_STATE", msg: "Invalid public key")
+            disconnectSoon()
+            return
+        }
+
+        // 3. The peer's key is fixed for the whole connection (section 9.2).
+        if let existing = peerPub {
+            if existing != pub {
+                addLog("RX HELLO with a DIFFERENT key on the same connection. Disconnecting.")
+                sendError("", code: "BAD_STATE", msg: "Public key changed")
+                disconnectSoon()
+            }
+            return
+        }
+
         let name = object["name"] as? String ?? "?"
         peerName = name
+        peerPub = pub
         peerHello = true
         addLog("RX HELLO from \(name)")
     }
@@ -452,18 +528,42 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         let sid = object["session_id"] as? String ?? ""
         let fileName = String((object["file_name"] as? String ?? "?").prefix(120))
         let size = (object["file_size"] as? NSNumber)?.int64Value ?? 0
-        guard peerHello, session == nil else { return }
-        session = Session(id: sid, weAreSender: false, fileName: fileName, fileSize: size)
+
+        guard peerHello, let own = ownKey, let pub = peerPub else {
+            sendError(sid, code: "BAD_STATE", msg: "Send HELLO first")
+            return
+        }
+        guard session == nil else {
+            addLog("RX OFFER while a session is active, answering BUSY")
+            sendError(sid, code: "BUSY", msg: "A session is already active")
+            return
+        }
+        guard isValidSessionID(sid) else {
+            sendError(sid, code: "BAD_SESSION", msg: "session_id must be 32 lowercase hex characters")
+            return
+        }
+
+        // [v2] derive the keys and the code now, so the code can be shown before the user answers
+        let keys: AirBridgeCrypto.SessionKeys
+        do {
+            keys = try AirBridgeCrypto.deriveSession(sessionId: sid, own: own, peerPublic: pub, weAreMac: true)
+        } catch {
+            addLog("Key derivation failed: \(error)")
+            sendError(sid, code: "BAD_SESSION", msg: "Key derivation failed")
+            return
+        }
+
+        session = Session(id: sid, weAreSender: false, fileName: fileName, fileSize: size, keys: keys)
         armTimeout(sessionID: sid, seconds: GattClient.receiverExpiry, weAreSender: false)
-        incomingOffer = IncomingOffer(id: sid, peerName: peerName, fileName: fileName, fileSize: size)
-        addLog("RX OFFER: \"\(fileName)\"")
+        incomingOffer = IncomingOffer(id: sid, peerName: peerName, fileName: fileName, fileSize: size, code: keys.code)
+        addLog("RX OFFER: \"\(fileName)\", code \(keys.code)")
     }
 
     private func armLinkTimeout() {
         linkTimeoutItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self = self, self.linkJob != nil else { return }
-            self.linkJob = nil
+            self.clearLink()
             self.addLog("The phone did not send Wi-Fi details within 45 s. Cancelled.")
         }
         linkTimeoutItem = item
@@ -474,14 +574,15 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         linkTimeoutItem?.cancel()
         linkTimeoutItem = nil
     }
-    
+
     private func handleAccept(_ object: [String: Any]) {
         let sid = object["session_id"] as? String ?? ""
         guard let s = session, s.weAreSender, s.id == sid else { return }
         cancelTimeout()
         session = nil
         linkJob = FileTransferClient.Job(sessionID: sid, weAreSender: true,
-                                         fileName: s.fileName, fileSize: s.fileSize, sourceURL: offeredURL)
+                                         fileName: s.fileName, fileSize: s.fileSize, sourceURL: offeredURL,
+                                         keys: s.keys)
         armLinkTimeout()
         addLog("ACCEPTED. Phone is setting up SoftAP...")
     }
@@ -490,6 +591,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         cancelTimeout()
         session = nil
         incomingOffer = nil
+        senderCode = nil
         addLog("Offer Rejected or Cancelled")
     }
 
@@ -499,7 +601,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         incomingOffer = nil
         addLog("RX ERROR: \(object["msg"] as? String ?? "Unknown")")
         cancelLinkTimeout()
-        linkJob = nil
+        clearLink()
     }
 
     // MARK: The BLE -> Wi-Fi Handoff
@@ -512,15 +614,32 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         }
         cancelLinkTimeout()
 
-        let ssid = object["ssid"] as? String ?? ""
-        let password = object["password"] as? String ?? ""
-        let hostFromPhone = object["host"] as? String ?? ""
-        let port = (object["port"] as? NSNumber)?.intValue ?? 0
-        addLog("RX Wi-Fi details: \(ssid), port \(port)")      // the password is not logged any more
+        // [v2] The details are sealed with k_ctrl_p2m (section 9.6). If this fails, cancel the session.
+        guard let sealed = object["sealed"] as? String else {
+            addLog("The Wi-Fi details were not sealed. Cancelled.")
+            sendError(sid, code: "BAD_SESSION", msg: "Missing sealed field")
+            clearLink()
+            return
+        }
+        let info: AirBridgeCrypto.HotspotInfo
+        do {
+            info = try AirBridgeCrypto.openHotspot(sealedBase64: sealed, sessionId: sid, key: job.keys.ctrlPhoneToMac)
+        } catch {
+            addLog("Could not decrypt the Wi-Fi details (wrong key or changed message). Cancelled.")
+            sendError(sid, code: "BAD_SESSION", msg: "Could not decrypt hotspot message")
+            clearLink()
+            return
+        }
+
+        let ssid = info.ssid
+        let password = info.password
+        let hostFromPhone = info.host
+        let port = info.port
+        addLog("RX Wi-Fi details: \(ssid), port \(port)")      // the password is never logged
 
         guard !ssid.isEmpty, port > 0, port <= 65535 else {
             addLog("The Wi-Fi details are incomplete. Cancelled.")
-            linkJob = nil
+            clearLink()
             return
         }
 
@@ -535,7 +654,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
             guard joined else {
                 self.addLog("WIFI: could not join, transfer cancelled")
-                DispatchQueue.main.async { self.linkJob = nil }
+                self.clearLink()
                 return
             }
 
@@ -544,7 +663,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             if host.isEmpty { host = self.joiner.gatewayAddress() ?? "" }
             guard !host.isEmpty else {
                 self.addLog("Could not work out the phone's address, transfer cancelled")
-                DispatchQueue.main.async { self.linkJob = nil }
+                self.clearLink()
                 self.restoreWiFi()
                 return
             }
@@ -553,18 +672,18 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             self.transfer.run(host: host, port: UInt16(port), job: job) { [weak self] ok, message in
                 guard let self = self else { return }
                 self.addLog(ok ? "TRANSFER OK: \(message)" : "TRANSFER FAILED: \(message)")
-                DispatchQueue.main.async { self.linkJob = nil }
+                self.clearLink()
                 // Give the phone a moment to shut its network down, then go back to the normal Wi-Fi.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.restoreWiFi() }
             }
         }
     }
-    
+
     func restoreWiFi() {
         wifiBusy = true
         joiner.restore { [weak self] _ in DispatchQueue.main.async { self?.wifiBusy = false } }
     }
-    
+
     private func canWriteToDownloads() -> Bool {
         guard let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return false }
         let probe = dir.appendingPathComponent(".airbridge-probe-\(UUID().uuidString)")
@@ -572,15 +691,12 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         try? FileManager.default.removeItem(at: probe)
         return true
     }
-    
-        
 }
 
 // MARK: - UI
 
 struct ContentView: View {
     @StateObject private var client = GattClient()
-    
 
     func pickFile() -> URL? {
         let panel = NSOpenPanel()
@@ -590,7 +706,6 @@ struct ContentView: View {
         return panel.runModal() == .OK ? panel.url : nil
     }
 
-    
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("AirBridge Mac Client").font(.title2)
@@ -615,11 +730,19 @@ struct ContentView: View {
                     .disabled(!client.peerHello)
                 }
 
+                // [v2] The sender's screen shows the code too. The user compares it with the phone.
+                if let code = client.senderCode {
+                    Text("Security code:  \(code)")
+                        .font(.system(.title3, design: .monospaced)).bold()
+                    Text("The phone must show the same code. Decline there if it does not.")
+                        .foregroundStyle(.secondary)
+                }
+
                 if !client.progressText.isEmpty {
                     ProgressView(value: client.progress)
                     Text(client.progressText).font(.system(.body, design: .monospaced))
                 }
-                
+
                 HStack {
                     Button("Disconnect SoftAP & Restore Wi-Fi") { client.restoreWiFi() }
                         .disabled(client.wifiBusy)
@@ -664,7 +787,7 @@ struct ContentView: View {
             Button("Accept") { client.respond(accept: true) }
             Button("Decline", role: .cancel) { client.respond(accept: false) }
         } message: { offer in
-            Text("\(offer.peerName) wants to send\n\(offer.fileName) (\(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file)))")
+            Text("\(offer.peerName) wants to send\n\(offer.fileName) (\(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file)))\n\nSecurity code:  \(offer.code)\nAccept only if the phone shows the same code.")
         }
     }
 }

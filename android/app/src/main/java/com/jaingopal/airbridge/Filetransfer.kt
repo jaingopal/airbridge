@@ -16,22 +16,28 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.security.GeneralSecurityException
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
- * Step 8: moves ONE file over TCP, in either direction. UNENCRYPTED for now.
+ * Moves ONE file over TCP, in either direction. ENCRYPTED (PROTOCOL.md v2, section 8).
  *
  * The phone is always the TCP server (it hosts the Wi-Fi network); the Mac connects.
  * Whether the phone sends or receives depends on [Expected.weAreSender].
  *
- * Frame format (PROTOCOL.md section 8; encryption will wrap the part after the length later):
- *   [4 bytes length N, big-endian][1 byte type][N-1 bytes body]
+ * Frame format:
+ *   [4 bytes length N, big-endian][N bytes = AES-256-GCM( [1 byte type][body] ) || 16-byte tag]
+ *   The 4 length bytes are the AAD. The nonce is a per-direction frame counter (never sent).
  *
- *   0x01 AUTH    body = session_id as 16 raw bytes (both sides send it first)
+ *   0x01 AUTH    body = session_id as 16 raw bytes (the Mac sends first, the phone answers)
  *   0x02 DATA    body = file bytes (up to 64 KiB)
- *   0x03 END     body = total file size, 8 bytes big-endian (the SHA-256 hash is added in step 10)
- *   0x04 RESULT  body = 1 byte: 0 ok, 1 size check failed, 2 could not write
+ *   0x03 END     body = total file size (8 bytes big-endian) || SHA-256 of the file (32 bytes)
+ *   0x04 RESULT  body = 1 byte: 0 ok, 1 size mismatch, 2 could not write, 3 hash mismatch
  *   0x05 ABORT   body = optional UTF-8 reason
+ *
+ * The phone keeps accepting connections until one authenticates or 60 s have passed, so a stranger
+ * who reaches the port cannot end the session by connecting first.
  *
  * Usage:
  *   val port = fileTransfer.start(Expected(...))   // returns the port to tell the Mac, or -1
@@ -51,10 +57,19 @@ class FileTransfer(
         val weAreSender: Boolean,
         val fileName: String,           // name from the OFFER
         val fileSize: Long,             // size from the OFFER, used for the size check
-        val sourceUri: Uri?             // only needed when sending
+        val sourceUri: Uri?,            // only needed when sending
+        val keys: AirBridgeCrypto.SessionKeys   // session keys from GattServer
     )
 
     private class TransferException(message: String) : Exception(message)
+
+    /** An authenticated connection with its own frame coder (counters start at 0 per connection). */
+    private class Link(
+        val socket: Socket,
+        val input: DataInputStream,
+        val output: DataOutputStream,
+        val coder: AirBridgeCrypto.FrameCoder
+    )
 
     companion object {
         private const val TYPE_AUTH = 0x01
@@ -66,18 +81,22 @@ class FileTransfer(
         private const val RESULT_OK = 0
         private const val RESULT_SIZE_MISMATCH = 1
         private const val RESULT_WRITE_ERROR = 2
+        private const val RESULT_HASH_MISMATCH = 3
 
         private const val CHUNK_SIZE = 64 * 1024
-        private const val MAX_FRAME = CHUNK_SIZE + 1 + 64
+        // length field = 1 (type) + up to 64 KiB (data) + 16 (GCM tag)
+        private const val MAX_FRAME = CHUNK_SIZE + 1 + AirBridgeCrypto.TAG_BYTES
+        private const val MIN_FRAME = 1 + AirBridgeCrypto.TAG_BYTES
         private const val BUFFER = 256 * 1024
 
-        private const val ACCEPT_TIMEOUT_MS = 60_000     // how long we wait for the Mac to connect
+        private const val ACCEPT_TIMEOUT_MS = 60_000L    // how long we wait for the Mac to authenticate
+        private const val AUTH_TIMEOUT_MS = 5_000L       // how long one connection may take to send AUTH
         private const val IDLE_TIMEOUT_MS = 20_000       // PROTOCOL.md section 10
     }
 
     @Volatile private var generation = 0
     private var server: ServerSocket? = null
-    private var client: Socket? = null
+    @Volatile private var client: Socket? = null
 
     // ------------------------------------------------------------------ start / stop
 
@@ -121,32 +140,11 @@ class FileTransfer(
         var ok = false
         var message = "Transfer failed"
         try {
-            server.soTimeout = ACCEPT_TIMEOUT_MS
             onLog("TCP: waiting for the Mac on port ${server.localPort}...")
-            val sock = server.accept()
-            client = sock
-            sock.tcpNoDelay = true
-            sock.soTimeout = IDLE_TIMEOUT_MS
-            try {
-                sock.receiveBufferSize = BUFFER
-                sock.sendBufferSize = BUFFER
-            } catch (_: Exception) {
-            }
-            onLog("TCP: Mac connected from ${sock.inetAddress.hostAddress}")
+            val link = acceptAuthenticated(server, exp)
+            onLog("TCP: Mac authenticated from ${link.socket.inetAddress.hostAddress}")
 
-            val input = DataInputStream(BufferedInputStream(sock.getInputStream(), BUFFER))
-            val output = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), BUFFER))
-
-            // Handshake: the Mac sends AUTH first, we check the session id and answer with ours.
-            val sessionBytes = sessionBytes(exp.sessionId)
-            val (type, body) = readFrame(input)
-            if (type != TYPE_AUTH || !body.contentEquals(sessionBytes)) {
-                throw TransferException("The Mac sent a wrong session id")
-            }
-            writeFrame(output, TYPE_AUTH, sessionBytes)
-            output.flush()
-
-            message = if (exp.weAreSender) sendFile(exp, input, output) else receiveFile(exp, input, output)
+            message = if (exp.weAreSender) sendFile(exp, link) else receiveFile(exp, link)
             ok = true
         } catch (e: SocketTimeoutException) {
             message = "Timed out: nothing from the Mac for too long"
@@ -160,15 +158,69 @@ class FileTransfer(
         finish(gen, exp.sessionId, ok, message)
     }
 
+    /**
+     * Keeps accepting connections until one sends a valid AUTH, or [ACCEPT_TIMEOUT_MS] have passed.
+     * A connection that fails (no key, wrong session id, bad frame, too slow) is closed and ignored.
+     * Throws SocketTimeoutException when the time is up.
+     */
+    private fun acceptAuthenticated(server: ServerSocket, exp: Expected): Link {
+        val sessionBytes = sessionBytes(exp.sessionId)
+        val deadline = System.currentTimeMillis() + ACCEPT_TIMEOUT_MS
+
+        while (true) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) throw SocketTimeoutException("No authenticated connection in time")
+            server.soTimeout = remaining.toInt()
+            val candidate = server.accept()      // throws SocketTimeoutException at the deadline
+            client = candidate
+
+            try {
+                candidate.tcpNoDelay = true
+                candidate.soTimeout = minOf(AUTH_TIMEOUT_MS, maxOf(remaining, 1L)).toInt()
+                try {
+                    candidate.receiveBufferSize = BUFFER
+                    candidate.sendBufferSize = BUFFER
+                } catch (_: Exception) {
+                }
+
+                val input = DataInputStream(BufferedInputStream(candidate.getInputStream(), BUFFER))
+                val output = DataOutputStream(BufferedOutputStream(candidate.getOutputStream(), BUFFER))
+                // A NEW coder for every connection: counters must start at 0.
+                val coder = AirBridgeCrypto.FrameCoder(
+                    sendKey = exp.keys.dataPhoneToMac,
+                    recvKey = exp.keys.dataMacToPhone
+                )
+
+                // The Mac sends AUTH first. It must decrypt AND carry our session id.
+                val (type, body) = readFrame(input, coder)
+                if (type != TYPE_AUTH || !body.contentEquals(sessionBytes)) {
+                    throw TransferException("wrong AUTH")
+                }
+                writeFrame(output, coder, TYPE_AUTH, sessionBytes)
+                output.flush()
+
+                candidate.soTimeout = IDLE_TIMEOUT_MS
+                return Link(candidate, input, output, coder)
+            } catch (e: Exception) {
+                onLog("TCP: ignored a connection that did not authenticate (${e.javaClass.simpleName})")
+                try { candidate.close() } catch (_: Exception) {}
+                client = null
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ phone SENDS
 
-    private fun sendFile(exp: Expected, input: DataInputStream, output: DataOutputStream): String {
+    private fun sendFile(exp: Expected, link: Link): String {
+        val output = link.output
+        val coder = link.coder
         val uri = exp.sourceUri ?: throw TransferException("No file was selected on the phone")
         val source = context.contentResolver.openInputStream(uri)
             ?: throw TransferException("Could not open the selected file")
 
         val meter = Meter(exp.fileSize)
         val buffer = ByteArray(CHUNK_SIZE)
+        val digest = MessageDigest.getInstance("SHA-256")
         var total = 0L
 
         source.use { stream ->
@@ -176,7 +228,8 @@ class FileTransfer(
                 val n = stream.read(buffer)
                 if (n < 0) break
                 if (n == 0) continue
-                writeFrame(output, TYPE_DATA, buffer, 0, n)
+                digest.update(buffer, 0, n)
+                writeFrame(output, coder, TYPE_DATA, buffer, 0, n)
                 total += n
                 meter.update(total)
             }
@@ -184,30 +237,37 @@ class FileTransfer(
 
         if (total != exp.fileSize) {
             try {
-                writeFrame(output, TYPE_ABORT, "file size changed".toByteArray())
+                writeFrame(output, coder, TYPE_ABORT, "file size changed".toByteArray())
                 output.flush()
             } catch (_: Exception) {
             }
             throw TransferException("The file changed while sending: read $total bytes, expected ${exp.fileSize}")
         }
 
-        writeFrame(output, TYPE_END, ByteBuffer.allocate(8).putLong(total).array())
+        // END = size (8 bytes) || SHA-256 (32 bytes)
+        val endBody = ByteBuffer.allocate(40).putLong(total).put(digest.digest()).array()
+        writeFrame(output, coder, TYPE_END, endBody)
         output.flush()
         val summary = meter.finish(total)
 
-        // The Mac checks the size and tells us the result.
-        val (type, body) = readFrame(input)
+        // The Mac checks size and hash and tells us the result.
+        val (type, body) = readFrame(link.input, coder)
         if (type != TYPE_RESULT || body.isEmpty()) throw TransferException("The Mac sent no result")
         return when (body[0].toInt()) {
             RESULT_OK -> "Sent \"${exp.fileName}\": $summary"
             RESULT_SIZE_MISMATCH -> throw TransferException("The Mac's size check failed")
+            RESULT_HASH_MISMATCH -> throw TransferException("The Mac's integrity check (SHA-256) failed")
             else -> throw TransferException("The Mac could not save the file")
         }
     }
 
     // ------------------------------------------------------------------ phone RECEIVES
 
-    private fun receiveFile(exp: Expected, input: DataInputStream, output: DataOutputStream): String {
+    private fun receiveFile(exp: Expected, link: Link): String {
+        val input = link.input
+        val output = link.output
+        val coder = link.coder
+
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             throw TransferException("Receiving files needs Android 10 or newer")
         }
@@ -229,21 +289,26 @@ class FileTransfer(
             val raw = resolver.openOutputStream(uri)
                 ?: throw TransferException("Could not open the file for writing")
             val meter = Meter(exp.fileSize)
+            val digest = MessageDigest.getInstance("SHA-256")
             var received = 0L
-            var endCount = -1L
+            var endSize = -1L
+            var endHash: ByteArray? = null
 
             BufferedOutputStream(raw, BUFFER).use { file ->
                 while (true) {
-                    val (type, body) = readFrame(input)
+                    val (type, body) = readFrame(input, coder)
                     when (type) {
                         TYPE_DATA -> {
                             received += body.size
                             if (received > exp.fileSize) throw TransferException("The Mac sent more data than it offered")
                             file.write(body)
+                            digest.update(body)
                             meter.update(received)
                         }
                         TYPE_END -> {
-                            endCount = if (body.size >= 8) ByteBuffer.wrap(body).long else -1L
+                            if (body.size != 40) throw TransferException("Bad END frame (${body.size} bytes)")
+                            endSize = ByteBuffer.wrap(body, 0, 8).long
+                            endHash = body.copyOfRange(8, 40)
                             break
                         }
                         TYPE_ABORT -> throw TransferException("The Mac aborted: ${String(body)}")
@@ -252,11 +317,18 @@ class FileTransfer(
                 }
             }
 
-            // Size check: what arrived must match the OFFER, and the Mac's own count.
-            if (received != exp.fileSize || endCount != received) {
-                writeFrame(output, TYPE_RESULT, byteArrayOf(RESULT_SIZE_MISMATCH.toByte()))
+            // (a) bytes received = size from the OFFER, (b) END size = bytes received.
+            if (received != exp.fileSize || endSize != received) {
+                writeFrame(output, coder, TYPE_RESULT, byteArrayOf(RESULT_SIZE_MISMATCH.toByte()))
                 output.flush()
                 throw TransferException("Size check failed: received $received bytes, expected ${exp.fileSize}")
+            }
+            // (c) the SHA-256 we computed = the one the Mac sent.
+            val expectedHash = endHash
+            if (expectedHash == null || !MessageDigest.isEqual(digest.digest(), expectedHash)) {
+                writeFrame(output, coder, TYPE_RESULT, byteArrayOf(RESULT_HASH_MISMATCH.toByte()))
+                output.flush()
+                throw TransferException("Integrity check failed: the file's SHA-256 does not match")
             }
 
             values.clear()
@@ -264,14 +336,14 @@ class FileTransfer(
             resolver.update(uri, values, null, null)
             success = true
 
-            writeFrame(output, TYPE_RESULT, byteArrayOf(RESULT_OK.toByte()))
+            writeFrame(output, coder, TYPE_RESULT, byteArrayOf(RESULT_OK.toByte()))
             output.flush()
             return "Received \"$name\" into Downloads/AirBridge: ${meter.finish(received)}"
         } catch (e: java.io.IOException) {
             if (e !is SocketTimeoutException && e !is EOFException) {
                 // Probably the disk or the file, not the network: tell the Mac.
                 try {
-                    writeFrame(output, TYPE_RESULT, byteArrayOf(RESULT_WRITE_ERROR.toByte()))
+                    writeFrame(output, coder, TYPE_RESULT, byteArrayOf(RESULT_WRITE_ERROR.toByte()))
                     output.flush()
                 } catch (_: Exception) {
                 }
@@ -284,26 +356,51 @@ class FileTransfer(
         }
     }
 
-    // ------------------------------------------------------------------ frames
+    // ------------------------------------------------------------------ frames (encrypted)
 
-    private fun writeFrame(out: DataOutputStream, type: Int, body: ByteArray, off: Int = 0, len: Int = body.size) {
-        out.writeInt(1 + len)
-        out.writeByte(type)
-        out.write(body, off, len)
+    private fun writeFrame(
+        out: DataOutputStream,
+        coder: AirBridgeCrypto.FrameCoder,
+        type: Int,
+        body: ByteArray,
+        off: Int = 0,
+        len: Int = body.size
+    ) {
+        val plain = ByteArray(1 + len)
+        plain[0] = type.toByte()
+        System.arraycopy(body, off, plain, 1, len)
+
+        val lengthBytes = ByteBuffer.allocate(4).putInt(plain.size + AirBridgeCrypto.TAG_BYTES).array()
+        val sealed = coder.seal(plain, lengthBytes)      // the length bytes are the AAD
+        out.write(lengthBytes)
+        out.write(sealed)
     }
 
-    private fun readFrame(input: DataInputStream): Pair<Int, ByteArray> {
-        val length = input.readInt()
-        if (length < 1 || length > MAX_FRAME) throw TransferException("Bad frame length $length")
-        val type = input.readUnsignedByte()
-        val body = ByteArray(length - 1)
-        input.readFully(body)
-        return Pair(type, body)
+    private fun readFrame(input: DataInputStream, coder: AirBridgeCrypto.FrameCoder): Pair<Int, ByteArray> {
+        val lengthBytes = ByteArray(4)
+        input.readFully(lengthBytes)
+        val length = ByteBuffer.wrap(lengthBytes).int
+        if (length < MIN_FRAME || length > MAX_FRAME) throw TransferException("Bad frame length $length")
+
+        val sealed = ByteArray(length)
+        input.readFully(sealed)
+
+        val plain = try {
+            coder.open(sealed, lengthBytes)
+        } catch (e: GeneralSecurityException) {          // includes AEADBadTagException
+            throw TransferException("A frame failed authentication")
+        }
+        return Pair(plain[0].toInt() and 0xFF, plain.copyOfRange(1, plain.size))
     }
 
     private fun sessionBytes(hex: String): ByteArray {
-        if (hex.length != 32) throw TransferException("Bad session id")
-        return ByteArray(16) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        val bytes = try {
+            AirBridgeCrypto.hexToBytes(hex)
+        } catch (e: Exception) {
+            throw TransferException("Bad session id")
+        }
+        if (bytes.size != 16) throw TransferException("Bad session id")
+        return bytes
     }
 
     // ------------------------------------------------------------------ helpers
