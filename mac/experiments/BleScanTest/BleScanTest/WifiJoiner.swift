@@ -1,5 +1,6 @@
 import Foundation
 import CoreWLAN
+import CoreLocation
 
 /// Joins and leaves a Wi-Fi network from code.
 ///
@@ -24,8 +25,8 @@ final class WiFiJoiner {
 
     /// If networksetup fails, also try CoreWLAN's associate(). Set to false to skip it.
     /// (On the development Mac, CoreWLAN fails every time with "tmpErr" -3900, so it rarely helps.)
-    var useCoreWLANFallback = true
-
+    var useNetworksetupFallback = true
+    
     private let queue = DispatchQueue(label: "airbridge.wifi")
     private var previousSSID: String?
     private var previousIP: String?
@@ -45,6 +46,8 @@ final class WiFiJoiner {
     }
 
     private func joinBlocking(ssid: String, password: String, locationAllowed: Bool) -> (Bool, String?) {
+        let status = CLLocationManager().authorizationStatus
+        onLog("WIFI: location status = \(status.rawValue)")
         guard let iface = CWWiFiClient.shared().interface() else {
             onLog("WIFI: no Wi-Fi interface found on this Mac")
             return (false, nil)
@@ -64,25 +67,22 @@ final class WiFiJoiner {
         previousIP = ipv4Address(of: ifname)
         onLog("WIFI: current network: \(previousSSID ?? "unknown"), IP \(previousIP ?? "none")")
 
-        // 1. PRIMARY: networksetup (the tool System Settings also uses). It does its own scan,
-        //    so no scan is needed first. Retry a few times in case the access point is still
-        //    starting up.
-        var joined = false
-        let networksetupAttempts = 3
-        for attempt in 1...networksetupAttempts {
-            onLog("WIFI: joining \"\(ssid)\" with networksetup (attempt \(attempt) of \(networksetupAttempts))...")
-            if joinWithNetworksetup(interface: ifname, ssid: ssid, password: password) {
-                joined = true
-                break
-            }
-            if attempt < networksetupAttempts { Thread.sleep(forTimeInterval: 2) }
-        }
+        // 1. PRIMARY: CoreWLAN. Scan for the network, then associate.
+        var joined = joinWithCoreWLAN(iface, ssid: ssid, password: password)
 
-        // 2. FALLBACK: CoreWLAN. On this Mac it has failed every time with "tmpErr" (-3900),
-        //    so it only runs if networksetup failed.
-        if !joined && useCoreWLANFallback {
-            onLog("WIFI: networksetup failed, trying CoreWLAN instead...")
-            joined = joinWithCoreWLAN(iface, ssid: ssid, password: password)
+        // 2. FALLBACK: networksetup (the tool System Settings also uses). It does its own scan.
+        //    Retry a few times in case the access point is still starting up.
+        if !joined && useNetworksetupFallback {
+            onLog("WIFI: CoreWLAN failed, trying networksetup instead...")
+            let networksetupAttempts = 3
+            for attempt in 1...networksetupAttempts {
+                onLog("WIFI: joining \"\(ssid)\" with networksetup (attempt \(attempt) of \(networksetupAttempts))...")
+                if joinWithNetworksetup(interface: ifname, ssid: ssid, password: password) {
+                    joined = true
+                    break
+                }
+                if attempt < networksetupAttempts { Thread.sleep(forTimeInterval: 2) }
+            }
         }
 
         guard joined else {

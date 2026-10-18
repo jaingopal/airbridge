@@ -1,7 +1,7 @@
 import SwiftUI
 import Combine
 import Network
-import CoreWLAN
+import CoreWLANCoreWLAN
 import CoreLocation
 
 // Test-only helper: scan for a network by name, join it, then go back to the previous one.
