@@ -341,6 +341,13 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         cancelTimeout()
         session = nil
         incomingOffer = nil
+        
+        if accept && !canWriteToDownloads() {
+            addLog("Can't save into Downloads. Allow it in System Settings > Privacy & Security > Files & Folders, then ask the phone to send again.")
+            sendJSON(["t": "reject", "session_id": s.id, "reason": "cannot_save"])
+            return
+        }
+        
         if accept {
             sendJSON(["t": "accept", "session_id": s.id])
             addLog("ACCEPTED \"\(s.fileName)\". Waiting for Hotspot credentials...")
@@ -556,6 +563,14 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     func restoreWiFi() {
         wifiBusy = true
         joiner.restore { [weak self] _ in DispatchQueue.main.async { self?.wifiBusy = false } }
+    }
+    
+    private func canWriteToDownloads() -> Bool {
+        guard let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return false }
+        let probe = dir.appendingPathComponent(".airbridge-probe-\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: probe.path, contents: Data()) else { return false }
+        try? FileManager.default.removeItem(at: probe)
+        return true
     }
     
         

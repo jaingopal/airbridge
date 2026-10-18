@@ -71,7 +71,9 @@ class MainActivity : AppCompatActivity() {
    // for offer accept and reject 
    private var offerDialog: AlertDialog? = null
 
-    private val hotspot by lazy { Hotspot(this) }   
+    private val hotspot by lazy {
+        Hotspot(this).also { it.onLog = { msg -> runOnUiThread { tvLog.append("\n$msg") } } }
+    }
 
    private fun startLinkFor(sessionId: String, weAreSender: Boolean, fileName: String, fileSize: Long) {
         runOnUiThread {
@@ -273,10 +275,6 @@ class MainActivity : AppCompatActivity() {
             else advPermissionLauncher.launch(advPermissions)
         }
         findViewById<Button>(R.id.btnStopScan).setOnClickListener { stopAll() }
-        findViewById<Button>(R.id.btnOffer).setOnClickListener {
-            val name = findViewById<EditText>(R.id.etFileName).text.toString().ifBlank { "holiday.mp4" }
-            gattServer.offer(name, 734_003_200L)   // fake 700 MB size, no real file yet
-        }
 
         findViewById<Button>(R.id.btnOffer).setOnClickListener {
             pickFile.launch(arrayOf("*/*"))

@@ -102,6 +102,12 @@ class Hotspot(context: Context) {
     /** Called if the system stops a LocalOnlyHotspot by itself. */
     var onStoppedBySystem: (() -> Unit)? = null
 
+    /**
+     * Status messages for your on-screen log. May be called from any thread, so post to the
+     * UI thread yourself (for example with runOnUiThread).
+     */
+    var onLog: (String) -> Unit = {}
+
     fun hasPermission(): Boolean =
         ContextCompat.checkSelfPermission(appContext, requiredPermission) ==
             PackageManager.PERMISSION_GRANTED
@@ -125,23 +131,38 @@ class Hotspot(context: Context) {
         }
     }
 
-    /** Shuts the network down and releases everything. Safe to call at any time. */
+    /**
+     * Shuts the network down and releases everything. Safe to call at any time.
+     * Every outcome is reported through [onLog], so you can see on the phone whether the hotspot is off.
+     */
     fun stop() {
         generation++
         isActive = false
 
+        val hadLocalHotspot = localReservation != null
         localReservation?.close()
         localReservation = null
+        if (hadLocalHotspot) log("Hotspot OFF (LocalOnlyHotspot closed)")
 
         val manager = p2pManager
         val channel = p2pChannel
         p2pManager = null
         p2pChannel = null
         if (manager != null && channel != null) {
+            log("Hotspot: switching the Wi-Fi Direct group off...")
             manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() = closeQuietly(channel)
-                override fun onFailure(reason: Int) = closeQuietly(channel)
+                override fun onSuccess() {
+                    log("Hotspot OFF (Wi-Fi Direct group removed)")
+                    closeQuietly(channel)
+                }
+
+                override fun onFailure(reason: Int) {
+                    log("Hotspot: could not remove the Wi-Fi Direct group (${p2pReasonText(reason)}). It may already be gone.")
+                    closeQuietly(channel)
+                }
             })
+        } else if (!hadLocalHotspot) {
+            log("Hotspot: stop() called, but nothing was running")
         }
     }
 
@@ -151,6 +172,7 @@ class Hotspot(context: Context) {
      * because removeGroup() would just fail then.
      */
     fun reset() {
+        log("Hotspot: state reset (the Wi-Fi stack is gone, nothing to switch off)")
         generation++
         isActive = false
         localReservation?.close()
@@ -344,6 +366,7 @@ class Hotspot(context: Context) {
                     localReservation?.close()
                     localReservation = null
                     isActive = false
+                    log("Hotspot OFF (stopped by the system)")
                     onStoppedBySystem?.invoke()
                 }
 
@@ -371,6 +394,15 @@ class Hotspot(context: Context) {
     }
 
     // ================================================================== helpers
+
+    private fun log(message: String) = onLog(message)
+
+    private fun p2pReasonText(reason: Int): String = when (reason) {
+        WifiP2pManager.ERROR -> "generic error"
+        WifiP2pManager.P2P_UNSUPPORTED -> "not supported"
+        WifiP2pManager.BUSY -> "busy"
+        else -> "code $reason"
+    }
 
     private fun fail(problem: Problem, message: String): Result<Info> =
         Result.failure(HotspotException(problem, message))
