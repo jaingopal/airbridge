@@ -108,7 +108,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     @Published var log: [String] = []
     @Published var phones: [Phone] = []
     @Published var stateText = "Bluetooth: starting..."
-    @Published var isScanning = false
+//    @Published var isScanning = false
     @Published var connectedName: String?
     @Published var ready = false
     @Published var peerHello = false
@@ -164,6 +164,20 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private var _epoch = 0
     private func currentEpoch() -> Int { epochLock.lock(); defer { epochLock.unlock() }; return _epoch }
     private func bumpEpoch() { epochLock.lock(); _epoch += 1; epochLock.unlock() }
+    
+    @Published var isScanning = UserDefaults.standard.object(forKey: "scan_enabled") as? Bool ?? true   // the toggle
+    @Published var connectedID: UUID?
+    @Published var connectingID: UUID?
+
+    private var pendingConnectID: UUID?
+    private var connectTimeoutItem: DispatchWorkItem?
+    private var scanTimer: Timer?
+    private var scanRadioOn = false
+    private var systemAsleep = false
+    private var displayAsleep = false
+    private static let scanOn: TimeInterval = 3
+    private static let scanOffIdle: TimeInterval = 7          // not connected: 3 s on, 7 s off
+    private static let scanOffConnected: TimeInterval = 27    // connected: 3 s on, 27 s off
 
     override init() {
         super.init()
@@ -182,12 +196,35 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
                 )
             }
         }
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.systemAsleep = true; self?.applyScanPolicy() }
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.systemAsleep = false; self?.applyScanPolicy() }
+        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.displayAsleep = true; self?.applyScanPolicy() }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.displayAsleep = false; self?.applyScanPolicy() }
+        
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshUIActive() }
+        nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshUIActive() } }
+        nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshUIActive() }
+        nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshUIActive() } }
     }
+    
+    static let shared = GattClient()
 
-    private func addLog(_ text: String) {
-        DispatchQueue.main.async { self.log.append(text) }
+    func addLog(_ text: String) {                       // was private
+        DispatchQueue.main.async {
+            self.log.append(text)
+            if self.log.count > 500 { self.log.removeFirst(self.log.count - 500) }
+        }
     }
-
     private var deviceID: String {
         if let saved = UserDefaults.standard.string(forKey: "device_id") { return saved }
         let new = UUID().uuidString
@@ -249,24 +286,98 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         @unknown default:    stateText = "Bluetooth: unexpected state"
         }
         addLog(stateText)
-        if central.state != .poweredOn { isScanning = false }
+        applyScanPolicy()
     }
 
-    func startScan() {
-        guard central.state == .poweredOn else { return }
-        phones.removeAll()
-        lastSeen.removeAll()
-        central.scanForPeripherals(withServices: [GattClient.serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
-        isScanning = true
-        addLog("Scanning...")
+    func startScan() { setScanning(true) }
+    func stopScan()  { setScanning(false) }
+    
+    func setScanning(_ on: Bool) {
+        if isScanning != on {
+            isScanning = on
+            UserDefaults.standard.set(on, forKey: "scan_enabled")
+            addLog(on ? "Scanning on" : "Scanning off")
+            if !on {
+                phones.removeAll(); lastSeen.removeAll()
+                peripherals = peripherals.filter { $0.key == connectedID || $0.key == connectingID }
+            }
+        }
+        applyScanPolicy()
     }
 
-    func stopScan() {
-        central.stopScan()
-        isScanning = false
-        addLog("Scan stopped")
+    private var scanAllowed: Bool {
+        isScanning && central.state == .poweredOn && !systemAsleep && !displayAsleep
     }
 
+    func applyScanPolicy() {
+        scanTimer?.invalidate(); scanTimer = nil
+        guard scanAllowed else { stopRadioScan(); return }
+        if uiActive {
+            // The user is looking at the window or the menu: scan continuously.
+            startRadioScan()
+            scheduleScanTimer(after: 4) { [weak self] in self?.activeTick() }
+        } else {
+            beginScanWindow()          // the battery-saving 3 s / 7 s cycle
+        }
+    }
+
+    private func startRadioScan() {
+        guard !scanRadioOn else { return }
+        central.scanForPeripherals(withServices: [GattClient.serviceUUID],
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        scanRadioOn = true
+    }
+
+    /// While the user is looking: every 4 s, drop phones that disappeared (not seen for 12 s).
+    private func activeTick() {
+        guard scanAllowed, uiActive else { return }
+        prunePhones(limit: 12)
+        scheduleScanTimer(after: 4) { [weak self] in self?.activeTick() }
+    }
+
+
+    /// Called when the menu opens: look right away instead of waiting for the next window.
+    func scanNow() { if scanAllowed { scanTimer?.invalidate(); beginScanWindow() } }
+
+    private func beginScanWindow() {
+        guard scanAllowed else { stopRadioScan(); return }
+        startRadioScan()
+        scheduleScanTimer(after: GattClient.scanOn) { [weak self] in self?.endScanWindow() }
+    }
+
+    private func endScanWindow() {
+        stopRadioScan()
+        prunePhones()
+        let off = (connected == nil) ? GattClient.scanOffIdle : GattClient.scanOffConnected
+        scheduleScanTimer(after: off) { [weak self] in self?.beginScanWindow() }
+    }
+
+    private func stopRadioScan() {
+        if scanRadioOn { central.stopScan(); scanRadioOn = false }
+    }
+
+    private func scheduleScanTimer(after seconds: TimeInterval, _ block: @escaping () -> Void) {
+        let t = Timer(timeInterval: seconds, repeats: false) { _ in block() }
+        t.tolerance = max(0.5, seconds * 0.2)        // lets macOS group our wake-ups with others
+        RunLoop.main.add(t, forMode: .common)
+        scanTimer = t
+    }
+
+    private func prunePhones(limit: TimeInterval? = nil) {
+        let cycle = GattClient.scanOn + (connected == nil ? GattClient.scanOffIdle : GattClient.scanOffConnected)
+        let limit = limit ?? cycle * 2.5
+        let now = Date()
+        phones.removeAll { p in
+            if p.id == connectedID || p.id == connectingID { return false }
+            guard let seen = lastSeen[p.id] else { return true }
+            return now.timeIntervalSince(seen) > limit
+        }
+        for id in Array(peripherals.keys)
+        where id != connectedID && id != connectingID && !phones.contains(where: { $0.id == id }) {
+            peripherals[id] = nil; lastSeen[id] = nil
+        }
+    }
+    
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let now = Date()
         peripherals[peripheral.identifier] = peripheral
@@ -281,20 +392,50 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             phones.append(Phone(id: peripheral.identifier, name: advName ?? peripheral.name ?? "(no name yet)", rssi: rssi))
         }
         lastSeen[peripheral.identifier] = now
-        phones.removeAll { phone in
-            guard let seen = lastSeen[phone.id] else { return true }
-            return now.timeIntervalSince(seen) > 15
-        }
+        
     }
 
     func connect(_ id: UUID) {
-        guard let peripheral = peripherals[id] else { return }
+        guard !linkActive else {
+            addLog("A transfer is in progress. Finish or cancel it before switching phones.")
+            return
+        }
+        if connectedID == id || connectingID == id { return }
+        if connected != nil {
+            addLog("Switching phones: disconnecting first")
+            pendingConnectID = id
+            cancelEverything(notifyPhone: true)
+            // If the system never reports the disconnect, carry on after 3 s.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self = self, self.pendingConnectID == id else { return }
+                self.pendingConnectID = nil
+                self.resetConnectionState()
+                self.startConnection(id)
+            }
+            return
+        }
+        startConnection(id)
+    }
+
+    private func startConnection(_ id: UUID) {
+        guard let peripheral = peripherals[id] else { addLog("That phone is no longer visible"); return }
         let name = phones.first(where: { $0.id == id })?.name ?? "phone"
-        stopScan()
         connected = peripheral
+        connectingID = id
         peripheral.delegate = self
         addLog("Connecting to \(name)...")
         central.connect(peripheral, options: nil)
+
+        // Connection attempts never time out by themselves.
+        connectTimeoutItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.connectingID == id else { return }
+            self.addLog("Could not connect to \(name) within 10 s. Cancelled.")
+            if let p = self.connected { self.central.cancelPeripheralConnection(p) }
+            self.resetConnectionState()
+        }
+        connectTimeoutItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: item)
     }
 
 
@@ -382,6 +523,10 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard peripheral === connected else { central.cancelPeripheralConnection(peripheral); return }
+        connectTimeoutItem?.cancel(); connectTimeoutItem = nil
+        connectedID = peripheral.identifier
+        connectingID = nil
         let name = phones.first(where: { $0.id == peripheral.identifier })?.name ?? peripheral.name ?? "phone"
         peerName = name
         connectedName = name
@@ -392,9 +537,11 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
         addLog("Connected to \(name). Looking for AirBridge service...")
         peripheral.discoverServices([GattClient.serviceUUID])
+        applyScanPolicy()
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if let c = connected, c !== peripheral { return }
         addLog("Connection failed: \(error?.localizedDescription ?? "unknown error")")
         resetConnectionState()
     }
@@ -425,7 +572,11 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         peripherals[peripheral.identifier] = nil
 
         resetConnectionState()
-        if scanAfterDisconnect {
+        if let next = pendingConnectID {
+            pendingConnectID = nil
+            scanAfterDisconnect = false
+            startConnection(next)                 // the switch: connect to the phone that was clicked
+        } else if scanAfterDisconnect {
             scanAfterDisconnect = false
             startScan()
         }
@@ -447,6 +598,10 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         peerHello = false
         ownKey = nil          // [v2] keys die with the connection
         peerPub = nil
+        connectedID = nil
+        connectingID = nil
+        connectTimeoutItem?.cancel(); connectTimeoutItem = nil
+        applyScanPolicy()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -831,13 +986,53 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         try? FileManager.default.removeItem(at: probe)
         return true
     }
+    
+    //helper by new files
+    var canOffer: Bool { ready && peerHello && !linkActive && senderCode == nil && incomingOffer == nil }
+
+    /// What the menu and the list show: discovered phones, plus the connected one even if it stopped advertising.
+    var menuDevices: [Phone] {
+        var list = phones
+        if let id = connectedID, !list.contains(where: { $0.id == id }) {
+            list.append(Phone(id: id, name: connectedName ?? "Phone", rssi: 0))
+        }
+        return list.sorted {
+            if ($0.id == connectedID) != ($1.id == connectedID) { return $0.id == connectedID }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    /// A file chosen in Finder. The app checks everything again; the extension is not trusted.
+    func offerFromFinder(_ url: URL) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            addLog("Finder: that is not a regular file"); NSSound.beep(); return
+        }
+        guard canOffer else {
+            addLog("Finder: not ready to send (no phone connected, or a transfer is running)"); NSSound.beep(); return
+        }
+        offerFile(url)
+    }
+
+    func prepareToQuit() {
+        transfer.cancel()
+        if let p = connected { central.cancelPeripheralConnection(p) }
+    }
+
+    //active ui so actively scan
+    private var uiActive = false {
+        didSet { if uiActive != oldValue { applyScanPolicy() } }
+    }
+    private func refreshUIActive() {
+        uiActive = NSApp.isActive || NSApp.keyWindow != nil
+    }
+    
 }
 
 // MARK: - UI
 
 struct ContentView: View {
-    @State private var showCodeStep = false
-    @StateObject private var client = GattClient()
+    @ObservedObject private var client = GattClient.shared
 
     func pickFile() -> URL? {
         let panel = NSOpenPanel()
@@ -855,7 +1050,7 @@ struct ContentView: View {
             HStack {
                 Button("1. Allow Location (For Wi-Fi)") { client.requestLocation() }
                 Spacer()
-                Button("Start scanning") { client.startScan() }.disabled(client.isScanning || client.connectedName != nil)
+                Button("Start scanning") { client.startScan() }.disabled(client.isScanning)
                 Button("Stop scanning") { client.stopScan() }.disabled(!client.isScanning)
                 if client.connectedName != nil {
                     Button("Disconnect") { client.disconnect() }
@@ -906,14 +1101,15 @@ struct ContentView: View {
                 }
             }
 
-            List(client.phones) { phone in
+            List(client.menuDevices) { phone in
+                let isConnected = phone.id == client.connectedID
                 HStack {
-                    Text(phone.name)
+                    Text(phone.name).foregroundStyle(isConnected ? Color.accentColor : Color.primary)
                     Text(String(phone.id.uuidString.prefix(8))).foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(phone.rssi) dBm").foregroundStyle(.secondary)
-                    Button("Connect") { client.connect(phone.id) }
-                        .disabled(client.connectedName != nil)
+                    if phone.rssi != 0 { Text("\(phone.rssi) dBm").foregroundStyle(.secondary) }
+                    Button(isConnected ? "Connected" : "Connect") { client.connect(phone.id) }
+                        .disabled(isConnected || client.linkActive)
                 }
             }
             .frame(height: 100)
@@ -934,47 +1130,6 @@ struct ContentView: View {
         .padding()
         .frame(minWidth: 640, minHeight: 600)
         // Dialog 1: the incoming file. Accept moves on to the code dialog; it does not accept yet.
-        .alert(
-            "Incoming file",
-            isPresented: Binding(get: { client.incomingOffer != nil && !showCodeStep }, set: { _ in }),
-            presenting: client.incomingOffer
-        ) { _ in
-            Button("Accept") { showCodeStep = true }
-            Button("Decline", role: .cancel) { client.respond(accept: false) }
-        } message: { offer in
-            Text("\(offer.peerName) wants to send\n\(offer.fileName) (\(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file)))")
-        }
-        // Dialog 2: the security code. This is the real accept or decline.
-        .background(
-            Color.clear.alert(
-                "Security code",
-                isPresented: Binding(get: { client.incomingOffer != nil && showCodeStep }, set: { _ in }),
-                presenting: client.incomingOffer
-            ) { _ in
-                Button("Accept") { showCodeStep = false; client.respond(accept: true) }
-                Button("Decline", role: .cancel) { showCodeStep = false; client.respond(accept: false) }
-            } message: { offer in
-                Text("\(offer.code)\n\nAccept only if the phone shows the same code.")
-            }
-        )
-        // Sender's code dialog: no buttons. It closes when senderCode becomes nil
-        // (phone accepted, declined, timed out, error, or disconnected).
-        .sheet(isPresented: Binding(get: { client.senderCode != nil }, set: { _ in })) {
-            VStack(spacing: 12) {
-                Text("SECURITY CODE").font(.headline)
-                Text(client.senderCode ?? "")
-                    .font(.system(size: 40, weight: .bold, design: .monospaced))
-                Text("The phone must show the same code.\nWaiting for the phone to accept or decline...")
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.secondary)
-                ProgressView()
-            }
-            .padding(32)
-            .frame(minWidth: 320)
-        }
-        // If the offer disappears (cancelled, expired, disconnected), go back to step 1 next time.
-        .onReceive(client.$incomingOffer) { offer in
-            if offer == nil { showCodeStep = false }
-        }
+        
     }
 }

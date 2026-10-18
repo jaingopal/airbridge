@@ -6,20 +6,84 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		14718F62308533BC00AAE675 /* AirBridgeFinder.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 14718F5B308533BC00AAE675 /* AirBridgeFinder.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		14718F60308533BC00AAE675 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 14718ED23083885900AAE675 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 14718F5A308533BC00AAE675;
+			remoteInfo = AirBridgeFinder;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		14718F67308533BC00AAE675 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				14718F62308533BC00AAE675 /* AirBridgeFinder.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		14718EDA3083885900AAE675 /* BleScanTest.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = BleScanTest.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		14718F5B308533BC00AAE675 /* AirBridgeFinder.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AirBridgeFinder.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		14718F63308533BC00AAE675 /* Exceptions for "AirBridgeFinder" folder in "AirBridgeFinder" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 14718F5A308533BC00AAE675 /* AirBridgeFinder */;
+		};
+		14718F69308534F800AAE675 /* Exceptions for "BleScanTest" folder in "AirBridgeFinder" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				FinderBridge.swift,
+			);
+			target = 14718F5A308533BC00AAE675 /* AirBridgeFinder */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		14718EDC3083885900AAE675 /* BleScanTest */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				14718F69308534F800AAE675 /* Exceptions for "BleScanTest" folder in "AirBridgeFinder" target */,
+			);
 			path = BleScanTest;
+			sourceTree = "<group>";
+		};
+		14718F5C308533BC00AAE675 /* AirBridgeFinder */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				14718F63308533BC00AAE675 /* Exceptions for "AirBridgeFinder" folder in "AirBridgeFinder" target */,
+			);
+			path = AirBridgeFinder;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		14718ED73083885900AAE675 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		14718F58308533BC00AAE675 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -33,6 +97,7 @@
 			isa = PBXGroup;
 			children = (
 				14718EDC3083885900AAE675 /* BleScanTest */,
+				14718F5C308533BC00AAE675 /* AirBridgeFinder */,
 				14718EDB3083885900AAE675 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -41,6 +106,7 @@
 			isa = PBXGroup;
 			children = (
 				14718EDA3083885900AAE675 /* BleScanTest.app */,
+				14718F5B308533BC00AAE675 /* AirBridgeFinder.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -55,10 +121,12 @@
 				14718ED63083885900AAE675 /* Sources */,
 				14718ED73083885900AAE675 /* Frameworks */,
 				14718ED83083885900AAE675 /* Resources */,
+				14718F67308533BC00AAE675 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				14718F61308533BC00AAE675 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				14718EDC3083885900AAE675 /* BleScanTest */,
@@ -69,6 +137,28 @@
 			productName = BleScanTest;
 			productReference = 14718EDA3083885900AAE675 /* BleScanTest.app */;
 			productType = "com.apple.product-type.application";
+		};
+		14718F5A308533BC00AAE675 /* AirBridgeFinder */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 14718F64308533BC00AAE675 /* Build configuration list for PBXNativeTarget "AirBridgeFinder" */;
+			buildPhases = (
+				14718F57308533BC00AAE675 /* Sources */,
+				14718F58308533BC00AAE675 /* Frameworks */,
+				14718F59308533BC00AAE675 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				14718F5C308533BC00AAE675 /* AirBridgeFinder */,
+			);
+			name = AirBridgeFinder;
+			packageProductDependencies = (
+			);
+			productName = AirBridgeFinder;
+			productReference = 14718F5B308533BC00AAE675 /* AirBridgeFinder.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -81,6 +171,9 @@
 				LastUpgradeCheck = 2620;
 				TargetAttributes = {
 					14718ED93083885900AAE675 = {
+						CreatedOnToolsVersion = 26.2;
+					};
+					14718F5A308533BC00AAE675 = {
 						CreatedOnToolsVersion = 26.2;
 					};
 				};
@@ -100,12 +193,20 @@
 			projectRoot = "";
 			targets = (
 				14718ED93083885900AAE675 /* BleScanTest */,
+				14718F5A308533BC00AAE675 /* AirBridgeFinder */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		14718ED83083885900AAE675 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		14718F59308533BC00AAE675 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -122,7 +223,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		14718F57308533BC00AAE675 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		14718F61308533BC00AAE675 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 14718F5A308533BC00AAE675 /* AirBridgeFinder */;
+			targetProxy = 14718F60308533BC00AAE675 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		14718EE33083885E00AAE675 /* Debug */ = {
@@ -251,6 +367,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				AUTOMATION_APPLE_EVENTS = NO;
+				CODE_SIGN_ENTITLEMENTS = BleScanTest/BleScanTest.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
@@ -258,13 +375,9 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
-				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
-				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
-				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
-				ENABLE_RESOURCE_ACCESS_CONTACTS = NO;
-				ENABLE_RESOURCE_ACCESS_LOCATION = YES;
 				ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY = NO;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Used to let your phone find this Mac";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Air Bridge needs location access to find and connect to the temporary Android hotspot";
@@ -272,6 +385,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = airbridge.BleScanTest;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -297,6 +411,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				AUTOMATION_APPLE_EVENTS = NO;
+				CODE_SIGN_ENTITLEMENTS = BleScanTest/BleScanTest.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
@@ -304,13 +419,9 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
-				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
-				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
-				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
-				ENABLE_RESOURCE_ACCESS_CONTACTS = NO;
-				ENABLE_RESOURCE_ACCESS_LOCATION = YES;
 				ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY = NO;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Used to let your phone find this Mac";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Air Bridge needs location access to find and connect to the temporary Android hotspot";
@@ -318,6 +429,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = airbridge.BleScanTest;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -331,6 +443,68 @@
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		14718F65308533BC00AAE675 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 52R43PFW9B;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SELECTED_FILES = readonly;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = AirBridgeFinder/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = AirBridgeFinder;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = airbridge.BleScanTest.AirBridgeFinder;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		14718F66308533BC00AAE675 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 52R43PFW9B;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SELECTED_FILES = readonly;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = AirBridgeFinder/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = AirBridgeFinder;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = airbridge.BleScanTest.AirBridgeFinder;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
@@ -354,6 +528,15 @@
 			buildConfigurations = (
 				14718EE63083885E00AAE675 /* Debug */,
 				14718EE73083885E00AAE675 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		14718F64308533BC00AAE675 /* Build configuration list for PBXNativeTarget "AirBridgeFinder" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				14718F65308533BC00AAE675 /* Debug */,
+				14718F66308533BC00AAE675 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
