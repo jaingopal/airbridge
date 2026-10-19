@@ -1,11 +1,3 @@
-//
-//  OfferPanelView.swift
-//  AirBridge
-//
-//  Created by Gopal Jain on 19/10/26.
-//
-
-
 import SwiftUI
 import AppKit
 import Combine
@@ -13,58 +5,116 @@ import Combine
 /// The dialogs for incoming files and security codes. They live in their own panel, so they
 /// are visible even when the main window is closed (the app runs in the menu bar).
 ///
-///  - Phone sends to the Mac:  "Incoming file" (Accept / Decline), then "Security code" (Accept / Decline).
-///  - Mac sends to the phone:  "Security code" with no buttons. It closes by itself when the phone answers.
+///  - Phone sends to the Mac:  "Incoming file" (Decline / Accept), then "Security code" (Decline / Accept).
+///  - Mac sends to the phone:  "Security code" with a Cancel button. Closes by itself when the phone answers.
 struct OfferPanelView: View {
     @ObservedObject var client: GattClient
     @State private var codeStep = false
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 18) {
             if let offer = client.incomingOffer {
-                if !codeStep {
-                    Text("Incoming file").font(.headline)
-                    Text("\(offer.peerName) wants to send")
-                        .foregroundStyle(.secondary)
-                    Text(offer.fileName)
-                        .font(.system(.body, design: .monospaced))
-                        .lineLimit(3)
-                        .multilineTextAlignment(.center)
-                    Text(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file))
-                        .foregroundStyle(.secondary)
-                    HStack {
-                        Button("Decline") { client.respond(accept: false) }
-                            .keyboardShortcut(.cancelAction)
-                        Button("Accept") { codeStep = true }          // only moves on to the code check
-                    }
-                } else {
-                    Text("SECURITY CODE").font(.headline)
-                    Text(offer.code)
-                        .font(.system(size: 40, weight: .bold, design: .monospaced))
-                    Text("Accept only if the phone shows the same code.")
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.secondary)
-                    HStack {
-                        Button("Decline") { codeStep = false; client.respond(accept: false) }
-                            .keyboardShortcut(.cancelAction)
-                        Button("Accept") { codeStep = false; client.respond(accept: true) }   // the real accept
-                    }
-                }
+                if !codeStep { incomingStep(offer) } else { codeStepView(offer) }
             } else if let code = client.senderCode {
-                Text("SECURITY CODE").font(.headline)
-                Text(code)
-                    .font(.system(size: 40, weight: .bold, design: .monospaced))
-                Text("The phone must show the same code.\nWaiting for the phone to accept or decline...")
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.secondary)
-                ProgressView().controlSize(.small)
+                senderStep(code)
             }
         }
-        .padding(24)
-        .frame(width: 360)
+        .padding(28)
+        .frame(width: 400)
+        .background(Theme.bg)
         .onReceive(client.$incomingOffer) { offer in
             if offer == nil { codeStep = false }       // offer cancelled, expired or answered
         }
+    }
+
+    // ---------------------------------------------------------------- steps
+
+    private func incomingStep(_ offer: IncomingOffer) -> some View {
+        VStack(spacing: 18) {
+            header("INCOMING FILE", offer.peerName)
+
+            VStack(spacing: 4) {
+                Text(offer.fileName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .multilineTextAlignment(.center)
+                Text(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file))
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.muted)
+            }
+            .frame(maxWidth: .infinity)
+            .card()
+
+            HStack(spacing: 12) {
+                Button("Decline") { client.respond(accept: false) }
+                    .buttonStyle(.pill(.danger))
+                    .keyboardShortcut(.cancelAction)
+                Button("Accept") { codeStep = true }          // only moves on to the code check
+                    .buttonStyle(.pill(.primary))
+            }
+        }
+    }
+
+    private func codeStepView(_ offer: IncomingOffer) -> some View {
+        VStack(spacing: 18) {
+            header("SECURITY CODE", nil)
+            codeBox(offer.code)
+            Text("Accept only if \(offer.peerName) shows exactly the same code.")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.muted)
+                .multilineTextAlignment(.center)
+
+            HStack(spacing: 12) {
+                Button("Decline") { codeStep = false; client.respond(accept: false) }
+                    .buttonStyle(.pill(.danger))
+                    .keyboardShortcut(.cancelAction)
+                Button("Accept") { codeStep = false; client.respond(accept: true) }   // the real accept
+                    .buttonStyle(.pill(.success))
+            }
+        }
+    }
+
+    private func senderStep(_ code: String) -> some View {
+        VStack(spacing: 18) {
+            header("SECURITY CODE", nil)
+            codeBox(code)
+            Text("\(client.connectedName ?? "The phone") must show the same code.\nWaiting for it to accept...")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.muted)
+                .multilineTextAlignment(.center)
+            ProgressView().controlSize(.small)
+            Button("Cancel") { client.cancelOffer() }
+                .buttonStyle(.pill(.danger))
+        }
+    }
+
+    // ---------------------------------------------------------------- pieces
+
+    private func header(_ title: String, _ subtitle: String?) -> some View {
+        VStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 12, weight: .bold))
+                .tracking(2)
+                .foregroundColor(Theme.accent)
+            if let subtitle = subtitle {
+                Text(subtitle)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(Theme.text)
+            }
+        }
+    }
+
+    private func codeBox(_ code: String) -> some View {
+        Text(code)
+            .font(.system(size: 44, weight: .bold, design: .monospaced))
+            .tracking(4)
+            .foregroundColor(Theme.text)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 18)
+            .background(RoundedRectangle(cornerRadius: 16).fill(Theme.codeBg))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.accent, lineWidth: 1.5))
     }
 }
 
@@ -87,12 +137,15 @@ final class OfferPanelController {
     private func show() {
         if panel == nil {
             let p = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 380, height: 220),
+                contentRect: NSRect(x: 0, y: 0, width: 400, height: 260),
                 styleMask: [.titled, .utilityWindow, .nonactivatingPanel],   // clicking it does not activate the app
                 backing: .buffered,
                 defer: false
             )
             p.title = "AirBridge"
+            p.titleVisibility = .hidden
+            p.titlebarAppearsTransparent = true
+            p.backgroundColor = Theme.bgNS
             p.isFloatingPanel = true
             p.level = .floating
             p.hidesOnDeactivate = false
@@ -105,7 +158,6 @@ final class OfferPanelController {
             p.center()
             panel = p
         }
-//        if activate { NSApp.activate(ignoringOtherApps: true) }
         panel?.orderFrontRegardless()
     }
 

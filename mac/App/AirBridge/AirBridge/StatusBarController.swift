@@ -4,30 +4,32 @@ import Combine
 
 // MARK: - The menu bar item and its pop-up
 
-/// An NSPopover with `.transient` behaviour closes when you click inside our own app. Clicks in other
-/// apps, switching desktops (Spaces) and Cmd-Tab never reach us as clicks, so they are watched
-/// separately. Whenever the user leaves, the pop-up is CLOSED (not just hidden), so it cannot
-/// reappear later, and scanning stops.
+/// The pop-up is closed by US (behavior .applicationDefined), not by macOS, so that clicking the
+/// menu bar icon a second time simply closes it. It closes when:
+///   - the icon is clicked again
+///   - you click anywhere else (another app, the desktop, or our own windows)
+///   - another app comes to the front, or you switch desktops (Spaces)
 final class StatusBarController: NSObject, NSPopoverDelegate {
     private let client: GattClient
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let popover = NSPopover()
     private var cancellables = Set<AnyCancellable>()
     private var observers: [NSObjectProtocol] = []
-    private var clickMonitor: Any?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
 
     init(client: GattClient, openMainWindow: @escaping () -> Void) {
         self.client = client
         super.init()
 
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined          // we decide when it closes
         popover.delegate = self
 
         let host = NSHostingController(rootView: MenuBarView(openMainWindow: { [weak self] in
             self?.closePopover()
             openMainWindow()
         }))
-        host.sizingOptions = [.preferredContentSize]       // the pop-up follows the size of its content
+        host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
 
         if let button = statusItem.button {
@@ -36,19 +38,16 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
         updateIcon()
 
-        // Keep the icon in step with the state.
         client.$isScanning
             .combineLatest(client.$connectedID, client.$linkActive)
-            .receive(on: DispatchQueue.main)               // read the values after they have changed
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _, _ in self?.updateIcon() }
             .store(in: &cancellables)
 
-        // Leaving the app (another app comes to the front, Cmd-Tab) closes the pop-up.
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.closePopover() })
 
-        // Switching to another desktop (Space) closes it too.
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.closePopover() })
@@ -56,7 +55,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
-        removeClickMonitor()
+        removeClickMonitors()
     }
 
     private func updateIcon() {
@@ -76,40 +75,54 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     @objc private func togglePopover(_ sender: Any?) {
         if popover.isShown {
-            closePopover()
-        } else if let button = statusItem.button {
-            NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            closePopover()                  // second click on the icon: just close, nothing else
+            return
         }
+        guard let button = statusItem.button else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
     }
 
     /// Closes the pop-up for good and ends "the menu is being looked at".
     private func closePopover() {
         if popover.isShown { popover.close() }
         client.menuOpen = false
-        removeClickMonitor()
+        removeClickMonitors()
     }
 
-    private func removeClickMonitor() {
-        if let monitor = clickMonitor {
-            NSEvent.removeMonitor(monitor)
-            clickMonitor = nil
-        }
+    private func removeClickMonitors() {
+        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
+        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
     }
 
     func popoverDidShow(_ notification: Notification) {
         client.menuOpen = true
+        removeClickMonitors()
+
         // Clicks in OTHER apps or on the desktop never reach us, so listen for them globally.
-        removeClickMonitor()
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in self?.closePopover() }
+
+        // Clicks inside OUR OWN other windows (main window, panel) close it too.
+        // Clicks on the pop-up itself and on the menu bar icon are left alone.
+        localMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            guard let self = self else { return event }
+            let popupWindow = self.popover.contentViewController?.view.window
+            let iconWindow = self.statusItem.button?.window
+            if event.window != popupWindow && event.window != iconWindow {
+                self.closePopover()
+            }
+            return event
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {
         client.menuOpen = false
-        removeClickMonitor()
+        removeClickMonitors()
     }
 }
 
@@ -131,7 +144,9 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             let w = NSWindow(contentViewController: host)
             w.title = "AirBridge"
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            w.setContentSize(NSSize(width: 680, height: 640))
+            w.setContentSize(NSSize(width: 680, height: 700))
+            w.titlebarAppearsTransparent = true
+            w.backgroundColor = Theme.bgNS
             w.isReleasedWhenClosed = false
             w.delegate = self
             w.center()

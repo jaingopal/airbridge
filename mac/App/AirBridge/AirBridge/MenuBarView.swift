@@ -87,6 +87,7 @@ struct MenuBarView: View {
                 Text(client.progressText).font(.system(.caption, design: .monospaced))
             }
             Button("Cancel transfer") { client.cancelTransfer() }
+                .buttonStyle(.pill(.danger))
         }
     }
 

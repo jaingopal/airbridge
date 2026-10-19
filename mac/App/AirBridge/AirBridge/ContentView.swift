@@ -6,6 +6,12 @@ import CoreLocation
 import Network
 import AppKit
 
+enum DebugLog {
+    /// MASTER SWITCH. Set to false to remove the debug log completely:
+    /// nothing is recorded and the log section disappears from the window.
+    static let enabled = true
+}
+
 // MARK: - Framing (PROTOCOL.md section 3.6)
 func makeChunks(_ message: Data, msgId: UInt8, maxPayload: Int) -> [Data] {
     var chunks: [Data] = []
@@ -180,7 +186,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         transfer.onLog = { [weak self] in self?.addLog($0) }
         transfer.onProgress = { [weak self] done, total, bytesPerSecond in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, self.linkActive else { return }
                 self.progress = total > 0 ? Double(done) / Double(total) : 0
                 self.progressText = String(
                     format: "%.0f%%   %.1f / %.1f MB   %.1f MB/s (%.0f Mbit/s)",
@@ -452,6 +458,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     private let logStart = Date()
 
     func addLog(_ text: String) {
+        guard DebugLog.enabled else { return }
         let t = Date().timeIntervalSince(logStart)          // taken now, not when the main queue gets to it
         DispatchQueue.main.async {
             self.log.append(String(format: "[%7.1f] ", t) + text)
@@ -485,6 +492,8 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             self.linkJob = nil
             self.senderCode = nil
             self.linkStarted = false
+            self.progress = 0
+            self.progressText = ""
         }
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
@@ -882,6 +891,17 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             addLog("DECLINED \"\(s.fileName)\"")
         }
     }
+    
+    /// The user cancelled an offer THIS Mac made, before the phone answered.
+    func cancelOffer() {
+        guard let s = session, s.weAreSender else { return }
+        cancelTimeout()
+        session = nil
+        senderCode = nil
+        offeredURL = nil
+        sendJSON(["t": "reject", "session_id": s.id, "reason": "cancelled"])
+        addLog("You cancelled the offer \"\(s.fileName)\"")
+    }
 
     private func armTimeout(sessionID: String, seconds: Double, weAreSender: Bool) {
         cancelTimeout()
@@ -1252,8 +1272,9 @@ extension GattClient: CWEventDelegate {
 
 struct ContentView: View {
     @ObservedObject private var client = GattClient.shared
+    @AppStorage("show_log") private var showLog = true
 
-    func pickFile() -> URL? {
+    private func pickFile() -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -1261,91 +1282,196 @@ struct ContentView: View {
         return panel.runModal() == .OK ? panel.url : nil
     }
 
+    private var scanBinding: Binding<Bool> {
+        Binding(get: { client.isScanning }, set: { client.setScanning($0) })
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("AirBridge Mac Client").font(.title2)
-            Text(client.stateText)
+        VStack(alignment: .leading, spacing: 16) {
+            Text("AirBridge")
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(Theme.text)
 
-            HStack {
-                Button("Start scanning") { client.startScan() }.disabled(client.isScanning)
-                Button("Stop scanning") { client.stopScan() }.disabled(!client.isScanning || client.linkActive)
-                
+            statusCard
+            sendSection
+            if client.linkActive { transferCard }
+            devicesCard
+            logSection
+        }
+        .padding(24)
+        .frame(minWidth: 560, maxWidth: .infinity, minHeight: 620, maxHeight: .infinity, alignment: .top)
+        .background(Theme.bg)
+    }
+
+    // ---------------------------------------------------------------- status + switch
+
+    private var statusColor: Color {
+        if client.linkActive { return Theme.accent }
+        if client.connectedID != nil { return Theme.green }
+        if client.connectingID != nil { return Theme.amber }
+        return client.isScanning ? Theme.accent : Theme.grey
+    }
+
+    private var statusTitle: String {
+        if client.linkActive { return "Transferring" }
+        if client.connectedName != nil { return "Connected" }
+        if client.connectingID != nil { return "Connecting..." }
+        return client.isScanning ? "Looking for phones..." : "Scanning is off"
+    }
+
+    private var statusSubtitle: String {
+        if let name = client.connectedName { return name }
+        if !client.isScanning { return "Turn on to let this Mac find your phone" }
+        return client.stateText
+    }
+
+    /// Tap anywhere on the card, or use the switch.
+    private var statusCard: some View {
+        HStack(spacing: 14) {
+            Circle().fill(statusColor).frame(width: 14, height: 14)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(statusTitle)
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(Theme.text)
+                Text(statusSubtitle)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.muted)
+            }
+            Spacer()
+            Toggle("", isOn: scanBinding)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.large)
+                .tint(Theme.accent)
+                .disabled(client.linkActive)
+        }
+        .padding(20)
+        .background(RoundedRectangle(cornerRadius: 18).fill(client.isScanning ? Theme.cardOn : Theme.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18)
+                .stroke(client.isScanning ? statusColor : Theme.stroke, lineWidth: 1.5)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18))
+        .onTapGesture {
+            if !client.linkActive { client.setScanning(!client.isScanning) }
+        }
+    }
+
+    // ---------------------------------------------------------------- send
+
+    @ViewBuilder private var sendSection: some View {
+        if client.connectedID != nil {
+            Button("Send a file to \(client.connectedName ?? "the phone")") {
+                if let url = pickFile() { client.offerFile(url) }
+            }
+            .buttonStyle(.pill(.secondary))
+            .disabled(!client.canOffer)
+        }
+    }
+
+    // ---------------------------------------------------------------- transfer (from "accepted" until it ends)
+
+    private var transferCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionLabel("TRANSFER IN PROGRESS").foregroundStyle(Theme.accent)
+
+            if client.progressText.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Setting up the connection...")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.muted)
+                }
+                ProgressView().progressViewStyle(.linear).tint(Theme.accent)
+            } else {
+                ProgressView(value: client.progress).progressViewStyle(.linear).tint(Theme.accent)
+                Text(client.progressText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Theme.muted)
             }
 
-            if let name = client.connectedName {
-                Text("Connected to \(name)").bold()
-                HStack {
-                    Button("Choose file and offer to phone") {
-                        if let url = pickFile() { client.offerFile(url) }
-                    }
-                    .disabled(!client.peerHello)
-                }
+            Button("Cancel transfer") { client.cancelTransfer() }
+                .buttonStyle(.pill(.danger))
+                .padding(.top, 4)
+        }
+        .card()
+    }
 
-                // [v2] The sender's screen shows the code too. The user compares it with the phone.
-                if let code = client.senderCode {
-                    Text("Security code:  \(code)")
-                        .font(.system(.title3, design: .monospaced)).bold()
-                    Text("The phone must show the same code. Decline there if it does not.")
-                        .foregroundStyle(.secondary)
-                }
+    // ---------------------------------------------------------------- phones
 
-                if client.linkActive || !client.progressText.isEmpty {
-                    HStack {
-                        if client.progressText.isEmpty {
-                            ProgressView().scaleEffect(0.6)
-                            Text("Setting up the link...")
-                        } else {
-                            ProgressView(value: client.progress)
-                        }
-                        if client.linkActive {
-                            Button("Cancel") { client.cancelTransfer() }
-                        }
-                    }
-                    if !client.progressText.isEmpty {
-                        Text(client.progressText).font(.system(.body, design: .monospaced))
-                    }
-                }
-
-//                HStack {
-//                    Button("Disconnect SoftAP & Restore Wi-Fi") { client.restoreWiFi() }
-//                        .disabled(client.wifiBusy || client.linkActive)
-//                    if client.wifiBusy {
-//                        ProgressView().scaleEffect(0.5)
-//                    }
-//                }
-            }
-
-            List(client.menuDevices) { phone in
-                let isConnected = phone.id == client.connectedID
-                HStack {
-                    Text(phone.name).foregroundStyle(isConnected ? Color.accentColor : Color.primary)
-                    Text(String(phone.id.uuidString.prefix(8))).foregroundStyle(.secondary)
-                    Spacer()
-                    if phone.rssi != 0 { Text("\(phone.rssi) dBm").foregroundStyle(.secondary) }
-                    Button(isConnected ? "Disconnect" : "Connect") {
-                        if isConnected { client.disconnect() } else { client.connect(phone.id) }
-                    }
-                    .disabled(client.linkActive)
-                }
-            }
-            .frame(height: 100)
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(client.log.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(.body, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private var devicesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionLabel("PHONES")
+            if client.menuDevices.isEmpty {
+                Text(client.isScanning ? "No phones found yet" : "Turn scanning on to find phones")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.muted)
+            } else {
+                ForEach(client.menuDevices) { phone in deviceRow(phone) }
             }
         }
-        .padding()
-        .frame(minWidth: 640, minHeight: 600)
-        // Dialog 1: the incoming file. Accept moves on to the code dialog; it does not accept yet.
-        
+        .card()
+    }
+
+    private func deviceRow(_ phone: Phone) -> some View {
+        let isConnected = phone.id == client.connectedID
+        return HStack(spacing: 10) {
+            Image(systemName: "iphone").foregroundStyle(isConnected ? Theme.green : Theme.muted)
+            Text(phone.name)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+            Text(String(phone.id.uuidString.prefix(8)))
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(Theme.muted)
+            Spacer()
+            if phone.rssi != 0 {
+                Text("\(phone.rssi) dBm").font(.system(size: 12)).foregroundStyle(Theme.muted)
+            }
+            Button(isConnected ? "Disconnect" : "Connect") {
+                if isConnected { client.disconnect() } else { client.connect(phone.id) }
+            }
+            .buttonStyle(.pill(isConnected ? .danger : .secondary, compact: true))
+            .disabled(client.linkActive)
+        }
+    }
+
+    // ---------------------------------------------------------------- debug log
+
+    @ViewBuilder private var logSection: some View {
+        if DebugLog.enabled {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    sectionLabel("DEBUG LOG")
+                    Spacer()
+                    Toggle("", isOn: $showLog)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .tint(Theme.accent)
+                }
+                if showLog {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(Array(client.log.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(Theme.muted)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                    }
+                    .frame(minHeight: 120, maxHeight: .infinity)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Theme.card))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.stroke, lineWidth: 1))
+                }
+            }
+        }
+    }
+
+    private func sectionLabel(_ text: String) -> Text {
+        Text(text).font(.system(size: 11, weight: .bold)).tracking(1.2).foregroundColor(Theme.muted)
     }
 }
