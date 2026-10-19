@@ -35,7 +35,8 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
     private lateinit var statusDot: View
     private lateinit var tvStatus: TextView
     private lateinit var tvStatusSub: TextView
-    private lateinit var btnToggle: Button
+    private lateinit var swPower: SwitchCompat
+    private lateinit var statusCard: View
     private lateinit var btnSend: Button
     private lateinit var btnCancelTransfer: Button
     private lateinit var progressCard: View
@@ -65,6 +66,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
                     Permissions.missing(this).joinToString { it.substringAfterLast('.') },
                 Toast.LENGTH_LONG
             ).show()
+            render(AirBridgeEngine.status)
         }
     }
 
@@ -99,7 +101,9 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         statusDot = findViewById(R.id.statusDot)
         tvStatus = findViewById(R.id.tvStatus)
         tvStatusSub = findViewById(R.id.tvStatusSub)
-        btnToggle = findViewById(R.id.btnToggle)
+        swPower = findViewById(R.id.swPower)
+        statusCard = findViewById(R.id.statusCard)
+        statusCard.setOnClickListener { swPower.performClick() }
         btnSend = findViewById(R.id.btnSend)
         btnCancelTransfer = findViewById(R.id.btnCancelTransfer)
         progressCard = findViewById(R.id.progressCard)
@@ -110,10 +114,10 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
 
-        btnToggle.setOnClickListener {
-            if (AirBridgeEngine.status.state == AirBridgeEngine.State.OFF) turnOn()
-            else AirBridgeService.stop(this)
+        swPower.setOnClickListener {
+            if (swPower.isChecked) turnOn() else AirBridgeService.stop(this)
         }
+
         btnSend.setOnClickListener { pickFile.launch(arrayOf("*/*")) }
         btnCancelTransfer.setOnClickListener { AirBridgeEngine.current?.cancelTransfer() }
 
@@ -204,6 +208,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
     private fun startIfReady() {
         if (!Permissions.bluetoothEnabled(this)) {
             Toast.makeText(this, "Turn on Bluetooth first", Toast.LENGTH_LONG).show()
+            render(AirBridgeEngine.status)
             return
         }
         AirBridgeService.start(this)
@@ -227,6 +232,16 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         )
     }
 
+    /** Card outline lights up in the status colour while AirBridge is on. */
+    private fun styleCard(color: Int, on: Boolean) {
+        val density = resources.displayMetrics.density
+        statusCard.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (on) "#1B2230" else "#181C23"))
+            cornerRadius = 20f * density
+            setStroke((1.5f * density).toInt(), if (on) color else Color.parseColor("#2C333F"))
+        }
+    }
+
     // ------------------------------------------------------------------ drawing
 
     private fun render(status: AirBridgeEngine.Status) {
@@ -243,11 +258,12 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
                 Triple(RED, "Bluetooth is off", "Turn it on, then start AirBridge")
         }
         (statusDot.background.mutate() as GradientDrawable).setColor(color)
+        styleCard(color, status.state != AirBridgeEngine.State.OFF)
         tvStatus.text = title
         tvStatusSub.text = sub
         tvStatusSub.visibility = if (sub.isEmpty()) View.GONE else View.VISIBLE
 
-        btnToggle.text = if (status.state == AirBridgeEngine.State.OFF) "Turn on" else "Turn off"
+        swPower.isChecked = status.state != AirBridgeEngine.State.OFF
         updateSendButton(status)
     }
 
