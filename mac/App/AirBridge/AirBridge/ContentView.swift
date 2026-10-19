@@ -9,7 +9,7 @@ import AppKit
 enum DebugLog {
     /// MASTER SWITCH. Set to false to remove the debug log completely:
     /// nothing is recorded and the log section disappears from the window.
-    static let enabled = true
+    static let enabled = false
 }
 
 // MARK: - Framing (PROTOCOL.md section 3.6)

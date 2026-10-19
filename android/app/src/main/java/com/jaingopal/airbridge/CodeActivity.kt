@@ -69,6 +69,7 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
     }
 
     private var sessionId = ""
+    private var isReceiveMode = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -90,6 +91,12 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
     }
 
     override fun onDestroy() {
+        // Left the screen without answering (back button, swipe away)? The offer is still pending,
+        // so bring the notification back. If it was answered or ended, pendingOffer is already null
+        // and this does nothing.
+        if (isReceiveMode && !isChangingConfigurations) {
+            AirBridgeEngine.current?.restoreOfferNotification(sessionId)
+        }
         AirBridgeEngine.removeListener(this)
         super.onDestroy()
     }
@@ -113,6 +120,8 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
         }
 
         val isReceive = mode == MODE_RECEIVE
+        isReceiveMode = isReceive
+        if (isReceive) engine.dismissOfferNotification(sessionId)
         val sizeText = Formatter.formatFileSize(this, size)
         val match = ViewGroup.LayoutParams.MATCH_PARENT
         val wrap = ViewGroup.LayoutParams.WRAP_CONTENT

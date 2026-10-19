@@ -309,6 +309,20 @@ class AirBridgeEngine private constructor(private val app: Context) {
 
     fun hasPendingOffer(sessionId: String): Boolean = pendingOffer?.sessionId == sessionId
 
+    /** The security-code screen is showing: the "wants to send a file" notification is no longer needed. */
+    fun dismissOfferNotification(sessionId: String) {
+        main.post {
+            if (pendingOffer?.sessionId == sessionId) Notifications.cancelOffer(app)
+        }
+    }
+
+    /** The code screen was left without an answer: the offer is still pending, so show the notification again. */
+    fun restoreOfferNotification(sessionId: String) {
+        main.post {
+            pendingOffer?.takeIf { it.sessionId == sessionId }?.let { Notifications.showIncomingOffer(app, it) }
+        }
+    }
+
     /** The user answered. Accepting makes the phone the receiver and starts the link. */
     fun respond(sessionId: String, accept: Boolean) {
         main.post {
