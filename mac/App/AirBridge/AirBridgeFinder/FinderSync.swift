@@ -59,23 +59,26 @@ class FinderSync: FIFinderSync {
 
         // Exactly one item, and not a folder.
         guard let selected = FIFinderSyncController.default().selectedItemURLs(),
-              selected.count == 1, let url = selected.first else { return nil }
-        var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            return nil
+              !selected.isEmpty, selected.count <= 10 else { return nil }
+        for url in selected {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                return nil
+            }
         }
 
+        let title = selected.count == 1
+            ? "Send via AirBridge to \(name)"
+            : "Send \(selected.count) files via AirBridge to \(name)"
         let menu = NSMenu(title: "")
-        let item = NSMenuItem(title: "Send via AirBridge to \(name)",
-                              action: #selector(sendViaAirBridge(_:)),
-                              keyEquivalent: "")
+        let item = NSMenuItem(title: title, action: #selector(sendViaAirBridge(_:)), keyEquivalent: "")
         item.target = self
         menu.addItem(item)
         return menu
     }
 
     @objc func sendViaAirBridge(_ sender: AnyObject?) {
-        guard let url = FIFinderSyncController.default().selectedItemURLs()?.first else { return }
-        FinderBridge.submit(path: url.path)        // the app checks it and sends the offer
+        guard let urls = FIFinderSyncController.default().selectedItemURLs(), !urls.isEmpty else { return }
+        FinderBridge.submit(paths: urls.map { $0.path })
     }
 }

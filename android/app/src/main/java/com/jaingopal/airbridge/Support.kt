@@ -19,12 +19,20 @@ import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 
+object Limits {
+    const val MAX_FILES = 10
+    const val MAX_NAME = 100
+    const val MAX_FILE_SIZE = 1L shl 50
+}
+
+data class OfferFile(val name: String, val size: Long)
+
 /**
  * The on-screen log. It lives OUTSIDE the activity, so lines written while the app is closed
  * (the service keeps running) are still there when you open it again.
  */
 object AirBridgeLog {
-    const val ENABLED = false
+    const val ENABLED = true
     private val lines = ArrayDeque<String>()
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
     private val main = Handler(Looper.getMainLooper())
@@ -112,7 +120,42 @@ object Prefs {
  */
 object FileSource {
 
-    class Opened(val fd: ParcelFileDescriptor, val name: String, val size: Long)
+    class Opened(val fd: ParcelFileDescriptor, val name: String, val size: Long) {
+        fun toOfferFile() = OfferFile(name.take(Limits.MAX_NAME), size)
+    }
+
+    /**
+     * Opens every file NOW (shared files lose their permission when the screen closes), offers them
+     * to the Mac and shows the code screen. Returns an error text, or null if it worked.
+     */
+    fun offer(context: Context, uris: List<Uri>): String? {
+        if (uris.isEmpty()) return "There is no file to send"
+        if (uris.size > Limits.MAX_FILES) return "You can send up to ${Limits.MAX_FILES} files at a time"
+        val engine = AirBridgeEngine.current ?: return "AirBridge is off. Turn it on from Quick Settings or the app."
+
+        val opened = ArrayList<Opened>()
+        fun closeAll() = opened.forEach { try { it.fd.close() } catch (_: Exception) {} }
+        for (uri in uris) {
+            val o = open(context, uri)
+            if (o == null) {
+                closeAll()
+                return "Can't read one of the files (empty, or its size is unknown)"
+            }
+            opened += o
+        }
+
+        val started = engine.offerFiles(opened)
+        if (started == null) {
+            closeAll()
+            return "No Mac is connected, or another transfer is running"
+        }
+        val peer = AirBridgeEngine.status.peerName ?: "the Mac"
+        context.startActivity(
+            CodeActivity.sendIntent(context, started.sessionId, started.code, peer, opened.map { it.toOfferFile() })
+        )
+        return null
+    }
+
 
     /** Returns null if the file cannot be read or its size is unknown. */
     fun open(context: Context, uri: Uri): Opened? {

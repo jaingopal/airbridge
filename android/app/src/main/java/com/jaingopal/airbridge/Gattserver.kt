@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import org.json.JSONObject
+import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 
@@ -46,13 +47,12 @@ import java.util.UUID
 class GattServer(
     private val context: Context,
     private val onLog: (String) -> Unit,
-    private val onIncomingOffer: (sessionId: String, peerName: String, fileName: String, fileSize: Long, code: String) -> Unit,
+    private val onIncomingOffer: (sessionId: String, peerName: String, files: List<OfferFile>, code: String) -> Unit,
     private val onOfferCancelled: () -> Unit,
     private val onLinkNeeded: (
         sessionId: String,
         weAreSender: Boolean,
-        fileName: String,
-        fileSize: Long,
+        files: List<OfferFile>,
         keys: AirBridgeCrypto.SessionKeys
     ) -> Unit,
     private val onLinkCancelled: (sessionId: String) -> Unit,
@@ -69,7 +69,7 @@ class GattServer(
         // about 250 bytes, so with true it takes ~14 chunks. Set to false for normal use.
         const val FORCE_SMALL_CHUNKS = false
 
-        const val MAX_MESSAGE = 4096
+        const val MAX_MESSAGE = 8192
 
         // PROTOCOL.md section 10: the sender gives up after 30 s without an answer.
         const val OFFER_TIMEOUT_MS = 30_000L
@@ -127,10 +127,12 @@ class GattServer(
     private class Session(
         val id: String,
         val weAreSender: Boolean,
-        val fileName: String,
-        val fileSize: Long,
+        val files: List<OfferFile>,
         val keys: AirBridgeCrypto.SessionKeys
-    )
+    ) {
+        val fileName: String get() = if (files.size == 1) files[0].name else "${files.size} files"
+        val fileSize: Long get() = files.sumOf { it.size }
+    }
 
     private class Conn(val device: BluetoothDevice) {
         var mtu = 23                      // BLE default until the Mac negotiates more
@@ -449,8 +451,6 @@ fun handleBluetoothOff() {
     /** The Mac offers us a file. */
     private fun onOffer(conn: Conn, json: JSONObject) {
         val sid = json.optString("session_id")
-        val fileName = json.optString("file_name", "?").take(120)
-        val size = json.optLong("file_size", 0)
 
         synchronized(conn) {
             val peerPub = conn.peerPub
@@ -467,6 +467,11 @@ fun handleBluetoothOff() {
                 sendError(conn, sid, "BAD_SESSION", "session_id must be 32 lowercase hex characters")
                 return
             }
+            val files = parseFiles(json)
+            if (files == null) {
+                sendError(conn, sid, "BAD_OFFER", "An offer must list 1 to ${Limits.MAX_FILES} files, each with a name and a size")
+                return
+            }
             val keys = try {
                 AirBridgeCrypto.deriveSession(sid, conn.ownKey, peerPub, weAreMac = false)
             } catch (e: Exception) {
@@ -474,11 +479,25 @@ fun handleBluetoothOff() {
                 sendError(conn, sid, "BAD_SESSION", "Key derivation failed")
                 return
             }
-            conn.session = Session(sid, false, fileName, size, keys)
+            conn.session = Session(sid, false, files, keys)
             armTimeout(conn, sid, RECEIVER_EXPIRY_MS, weAreSender = false)
-            onLog("RX OFFER from ${conn.peerName}: \"$fileName\" ($size bytes), code ${keys.code}")
-            onIncomingOffer(sid, conn.peerName, fileName, size, keys.code)
+            onLog("RX OFFER from ${conn.peerName}: ${files.size} file(s), ${files.sumOf { it.size }} bytes, code ${keys.code}")
+            onIncomingOffer(sid, conn.peerName, files, keys.code)
         }
+    }
+
+    private fun parseFiles(json: JSONObject): List<OfferFile>? {
+        val arr = json.optJSONArray("files") ?: return null
+        if (arr.length() !in 1..Limits.MAX_FILES) return null
+        val out = ArrayList<OfferFile>()
+        for (i in 0 until arr.length()) {
+            val f = arr.optJSONObject(i) ?: return null
+            val name = f.optString("n", "")
+            val size = f.optLong("s", -1)
+            if (name.isEmpty() || size < 0 || size > Limits.MAX_FILE_SIZE) return null
+            out += OfferFile(name.take(120), size)
+        }
+        return out
     }
 
     /** The Mac accepted the file WE offered, so we are the sender and must set up the link. */
@@ -498,7 +517,7 @@ fun handleBluetoothOff() {
                 onLog("Ignoring ACCEPT for an unknown session")
             }
         }
-        accepted?.let { onLinkNeeded(it.id, it.weAreSender, it.fileName, it.fileSize, it.keys) }
+        accepted?.let { onLinkNeeded(it.id, it.weAreSender, it.files, it.keys) }
     }
 
     /** Either the Mac declined our offer, or the Mac (as sender) cancelled its own offer. */
@@ -555,13 +574,13 @@ fun handleBluetoothOff() {
      * Offer a file to the first Mac that is connected and ready. Name and size come from the real file.
      * Returns the session id and the verification code to show on this screen, or null if not possible.
      */
-    fun offer(fileName: String, fileSize: Long): OfferStarted? {
+    fun offer(files: List<OfferFile>): OfferStarted? {
         val conn = synchronized(conns) { conns.values.firstOrNull { it.subscribed && it.gotHello } }
         if (conn == null) {
             onLog("Can't offer: no Mac is connected and ready")
             return null
         }
-        val result: OfferStarted? = synchronized(conn) {
+        return synchronized(conn) {
             val peerPub = conn.peerPub
             if (conn.session != null || peerPub == null) {
                 onLog("Can't offer: a session is already active")
@@ -574,20 +593,13 @@ fun handleBluetoothOff() {
                 onLog("Key derivation failed: ${e.message}")
                 return@synchronized null
             }
-            conn.session = Session(id, true, fileName, fileSize, keys)
+            conn.session = Session(id, true, files, keys)
             armTimeout(conn, id, OFFER_TIMEOUT_MS, weAreSender = true)
-            onLog("TX OFFER to ${conn.peerName}: \"$fileName\" ($fileSize bytes), code ${keys.code}. Waiting up to 30 s...")
-            sendJson(
-                conn,
-                JSONObject()
-                    .put("t", "offer")
-                    .put("session_id", id)
-                    .put("file_name", fileName)
-                    .put("file_size", fileSize)
-            )
+            onLog("TX OFFER to ${conn.peerName}: ${files.size} file(s), code ${keys.code}. Waiting up to 30 s...")
+            val list = JSONArray().apply { files.forEach { put(JSONObject().put("n", it.name).put("s", it.size)) } }
+            sendJson(conn, JSONObject().put("t", "offer").put("session_id", id).put("files", list))
             OfferStarted(id, keys.code)
         }
-        return result
     }
 
     /** The user answered the prompt for an incoming offer. Accepting makes us the RECEIVER. */
@@ -620,7 +632,7 @@ fun handleBluetoothOff() {
                 onLog("You DECLINED \"${s.fileName}\"")
             }
         }
-        accepted?.let { onLinkNeeded(it.id, it.weAreSender, it.fileName, it.fileSize, it.keys) }
+        accepted?.let { onLinkNeeded(it.id, it.weAreSender, it.files, it.keys) }
     }
 
     /** The user cancelled an offer THIS phone made, before the Mac answered. */

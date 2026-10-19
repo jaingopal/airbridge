@@ -86,8 +86,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func finderSend(_ note: Notification) {
-        guard let path = note.object as? String, !path.isEmpty else { return }
-        GattClient.shared.offerFromFinder(URL(fileURLWithPath: path))
+        guard let json = note.object as? String else { return }
+        let urls = FinderBridge.decode(json).filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) }
+        guard !urls.isEmpty else { return }
+        GattClient.shared.offerFromFinder(urls)
     }
 
     // Closing the window must not quit the app.

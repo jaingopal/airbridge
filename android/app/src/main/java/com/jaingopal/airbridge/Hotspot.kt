@@ -208,18 +208,21 @@ class Hotspot(context: Context) {
         val wantedSsid = "DIRECT-" + randomString(2) + "-AirBridge"
         val wantedPassword = randomString(12)       // WPA2 passphrase: 8 to 63 characters
 
-        val config = WifiP2pConfig.Builder()
-            .setNetworkName(wantedSsid)
-            .setPassphrase(wantedPassword)
-            .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)   // a request, not a guarantee
-            .build()
+        // If the phone is on a 5 GHz (or 6 GHz) network, put the group on that exact channel.
+        // Otherwise fall back to asking for the 5 GHz band.
+        val stationFreq = stationFrequencyMhz()
+        val sameChannel = if (stationFreq >= 5000) stationFreq else 0
+        val config = buildP2pConfig(wantedSsid, wantedPassword, sameChannel)
+        val fallbackConfig = if (sameChannel > 0) buildP2pConfig(wantedSsid, wantedPassword, 0) else null
+        log("Hotspot: phone's Wi-Fi is on $stationFreq MHz, group requested on " +
+            (if (sameChannel > 0) "$sameChannel MHz (same channel)" else "the 5 GHz band"))
 
         val myGeneration = generation
 
         // Clear any stale group first (avoids a BUSY error), then create ours.
         manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() = createGroup(manager, channel, config, myGeneration, callback)
-            override fun onFailure(reason: Int) = createGroup(manager, channel, config, myGeneration, callback)
+            override fun onSuccess() = createGroup(manager, channel, config, fallbackConfig, myGeneration, callback)
+            override fun onFailure(reason: Int) = createGroup(manager, channel, config, fallbackConfig, myGeneration, callback)
         })
     }
 
@@ -229,6 +232,7 @@ class Hotspot(context: Context) {
         manager: WifiP2pManager,
         channel: WifiP2pManager.Channel,
         config: WifiP2pConfig,
+        fallback: WifiP2pConfig?,
         myGeneration: Int,
         callback: (Result<Info>) -> Unit
     ) {
@@ -243,6 +247,13 @@ class Hotspot(context: Context) {
 
             override fun onFailure(reason: Int) {
                 if (myGeneration != generation) return
+                
+                if (fallback != null && reason != WifiP2pManager.P2P_UNSUPPORTED && reason != WifiP2pManager.BUSY) {
+                    log("Hotspot: the same-channel group was refused (${p2pReasonText(reason)}). Trying the 5 GHz band instead.")
+                    createGroup(manager, channel, fallback, null, myGeneration, callback)
+                    return
+                }
+
                 when (reason) {
                     WifiP2pManager.P2P_UNSUPPORTED -> {
                         releaseP2p()
@@ -442,5 +453,24 @@ class Hotspot(context: Context) {
             null
         }
         return if (value != null) bandName(value) else "Unknown"
+    }
+
+    /** Frequency (MHz) of the network the phone is connected to, or 0 if not connected. */
+    @Suppress("DEPRECATION")
+    private fun stationFrequencyMhz(): Int = try {
+        val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        wifi.connectionInfo?.frequency?.takeIf { it > 0 } ?: 0
+    } catch (_: Exception) {
+        0
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun buildP2pConfig(ssid: String, password: String, frequencyMhz: Int): WifiP2pConfig {
+        val builder = WifiP2pConfig.Builder()
+            .setNetworkName(ssid)
+            .setPassphrase(password)
+        if (frequencyMhz > 0) builder.setGroupOperatingFrequency(frequencyMhz)
+        else builder.setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+        return builder.build()
     }
 }

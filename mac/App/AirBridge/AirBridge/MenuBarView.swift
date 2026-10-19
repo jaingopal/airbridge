@@ -93,7 +93,7 @@ struct MenuBarView: View {
 
     @ViewBuilder private var actions: some View {
         if client.connectedID != nil {
-            Button("Send file...") { pickAndSend() }
+            Button("Send files...") { pickAndSend() }
                 .disabled(!client.canOffer)
         }
 
@@ -135,9 +135,9 @@ struct MenuBarView: View {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            client.offerFile(url)
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            client.offerFiles(panel.urls)
         }
     }
 }

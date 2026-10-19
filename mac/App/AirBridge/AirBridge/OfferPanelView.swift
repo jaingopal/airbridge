@@ -31,20 +31,17 @@ struct OfferPanelView: View {
 
     private func incomingStep(_ offer: IncomingOffer) -> some View {
         VStack(spacing: 18) {
-            header("INCOMING FILE", offer.peerName)
+            header(offer.files.count > 1 ? "INCOMING FILES" : "INCOMING FILE", offer.peerName)
 
-            VStack(spacing: 4) {
-                Text(offer.fileName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .multilineTextAlignment(.center)
-                Text(ByteCountFormatter.string(fromByteCount: offer.fileSize, countStyle: .file))
-                    .font(.system(size: 13))
-                    .foregroundStyle(Theme.muted)
+            VStack(spacing: 8) {
+                ForEach(Array(offer.files.enumerated()), id: \.offset) { _, f in
+                    fileRow(f.name, ByteCountFormatter.string(fromByteCount: f.size, countStyle: .file), bold: false)
+                }
+                if offer.files.count > 1 {
+                    Divider().overlay(Theme.stroke)
+                    fileRow("Total", ByteCountFormatter.string(fromByteCount: offer.totalSize, countStyle: .file), bold: true)
+                }
             }
-            .frame(maxWidth: .infinity)
             .card()
 
             HStack(spacing: 12) {
@@ -54,6 +51,20 @@ struct OfferPanelView: View {
                 Button("Accept") { codeStep = true }          // only moves on to the code check
                     .buttonStyle(.pill(.primary))
             }
+        }
+    }
+
+    private func fileRow(_ name: String, _ size: String, bold: Bool) -> some View {
+        HStack(spacing: 12) {
+            Text(name)
+                .font(.system(size: 14, weight: bold ? .bold : .medium))
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 8)
+            Text(size)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.muted)
         }
     }
 

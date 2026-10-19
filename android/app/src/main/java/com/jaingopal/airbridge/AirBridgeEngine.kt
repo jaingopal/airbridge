@@ -47,18 +47,21 @@ class AirBridgeEngine private constructor(private val app: Context) {
     class PendingOffer(
         val sessionId: String,
         val peerName: String,
-        val fileName: String,
-        val fileSize: Long,
+        val files: List<OfferFile>,
         val code: String
-    )
+    ) {
+        val title: String get() = if (files.size == 1) files[0].name else "${files.size} files"
+        val totalSize: Long get() = files.sumOf { it.size }
+    }
 
-    /** A file the phone offered. The file is held OPEN so that it can be read later. */
+    /** The phone's own offer. The files are held OPEN so that they can be read after the Mac accepts. */
     private class Outgoing(
         val sessionId: String,
-        val fd: ParcelFileDescriptor,
-        val fileName: String,
-        val fileSize: Long
-    )
+        val fds: List<ParcelFileDescriptor>,
+        val files: List<OfferFile>
+    ) {
+        val title: String get() = if (files.size == 1) files[0].name else "${files.size} files"
+    }
 
     companion object {
         @Volatile var current: AirBridgeEngine? = null
@@ -99,12 +102,12 @@ class AirBridgeEngine private constructor(private val app: Context) {
     private val gattServer = GattServer(
         context = app,
         onLog = { message -> log(message) },
-        onIncomingOffer = { sessionId, peerName, fileName, size, code ->
-            main.post { onIncomingOffer(PendingOffer(sessionId, peerName, fileName, size, code)) }
+        onIncomingOffer = { sessionId, peerName, files, code ->
+            main.post { onIncomingOffer(PendingOffer(sessionId, peerName, files, code)) }
         },
         onOfferCancelled = { main.post { onOfferCancelled() } },
-        onLinkNeeded = { sessionId, weAreSender, fileName, fileSize, keys ->
-            main.post { startLinkFor(sessionId, weAreSender, fileName, fileSize, keys) }
+        onLinkNeeded = { sessionId, weAreSender, files, keys ->
+            main.post { startLinkFor(sessionId, weAreSender, files, keys) }
         },
         onLinkCancelled = { sessionId -> main.post { cancelLinkFromMac(sessionId) } },
         onPeerState = { connected, name -> main.post { onPeerState(connected, name) } }
@@ -303,7 +306,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
 
     private fun onIncomingOffer(offer: PendingOffer) {
         pendingOffer = offer
-        log("Incoming file \"${offer.fileName}\" from ${offer.peerName}. Waiting for you in the notification.")
+        log("Incoming file \"${offer.title}\" from ${offer.peerName}. Waiting for you in the notification.")
         Notifications.showIncomingOffer(app, offer)
     }
 
@@ -351,8 +354,8 @@ class AirBridgeEngine private constructor(private val app: Context) {
         }
         val out = outgoing
         if (out != null && activeSessionId != out.sessionId) {
-            log("Your offer \"${out.fileName}\" was declined, cancelled or timed out")
-            Notifications.showResult(app, "Offer not accepted", "\"${out.fileName}\" was not accepted.")
+            log("Your offer \"${out.title}\" was declined, cancelled or timed out")
+            Notifications.showResult(app, "Offer not accepted", "\"${out.title}\" was not accepted.")
             notifyOfferEnded(out.sessionId)
             closeOutgoing()
         }
@@ -365,16 +368,18 @@ class AirBridgeEngine private constructor(private val app: Context) {
      * after the Mac accepts. Returns the session id and the code to show, or null if not possible
      * (the caller must then close [fd]).
      */
-    fun offerFile(fd: ParcelFileDescriptor, fileName: String, fileSize: Long): GattServer.OfferStarted? {
+    fun offerFiles(opened: List<FileSource.Opened>): GattServer.OfferStarted? {
         if (!wanted) return null
         if (outgoing != null || activeSessionId != null || pendingOffer != null) {
             log("Can't offer: another transfer is in progress")
             return null
         }
-        val started = gattServer.offer(fileName, fileSize) ?: return null
-        outgoing = Outgoing(started.sessionId, fd, fileName, fileSize)
+        val files = opened.map { it.toOfferFile() }
+        val started = gattServer.offer(files) ?: return null
+        outgoing = Outgoing(started.sessionId, opened.map { it.fd }, files)
         return started
     }
+
 
     /** The user cancelled their own offer before the Mac answered. */
     fun cancelOutgoing(sessionId: String) {
@@ -388,17 +393,16 @@ class AirBridgeEngine private constructor(private val app: Context) {
     }
 
     private fun closeOutgoing() {
-        outgoing?.let { try { it.fd.close() } catch (_: Exception) {} }
+        outgoing?.fds?.forEach { try { it.close() } catch (_: Exception) {} }
         outgoing = null
     }
 
     // ------------------------------------------------------------------ the link and the transfer
 
     private fun startLinkFor(
-        sessionId: String,
-        weAreSender: Boolean,
-        fileName: String,
-        fileSize: Long,
+        sessionId: String, 
+        weAreSender: Boolean, 
+        files: List<OfferFile>, 
         keys: AirBridgeCrypto.SessionKeys
     ) {
         if (!wanted) return
@@ -424,8 +428,9 @@ class AirBridgeEngine private constructor(private val app: Context) {
 
         // Open the listening port BEFORE the Mac can possibly connect.
         val port = fileTransfer.start(
-            FileTransfer.Expected(sessionId, weAreSender, fileName, fileSize, source?.fd, keys)
+            FileTransfer.Expected(sessionId, weAreSender, files, source?.fds, keys)
         )
+
         if (port < 0) {
             failLink(sessionId, "The phone could not open a port")
             return

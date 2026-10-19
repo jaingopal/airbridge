@@ -15,6 +15,10 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
+import android.net.Uri
+import android.provider.OpenableColumns 
+import androidx.appcompat.app.AlertDialog
+import androidx.activity.result.PickVisualMediaRequest
 
 /**
  * The app screen: a window onto the service. Status card, Turn on/off, Send a file,
@@ -71,27 +75,55 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
     }
 
     // The system file picker. Works for any file, no storage permission needed.
-    private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@registerForActivityResult
+    private val picked = ArrayList<Uri>()
 
-        val engine = AirBridgeEngine.current
-        if (engine == null) {
-            Toast.makeText(this, "Turn AirBridge on first", Toast.LENGTH_LONG).show()
-            return@registerForActivityResult
-        }
-        val opened = FileSource.open(this, uri)
-        if (opened == null) {
-            Toast.makeText(this, "Can't read that file (empty, or its size is unknown)", Toast.LENGTH_LONG).show()
-            return@registerForActivityResult
-        }
-        val started = engine.offerFile(opened.fd, opened.name, opened.size)
-        if (started == null) {
-            opened.fd.close()
-            Toast.makeText(this, "No Mac is connected, or another transfer is running", Toast.LENGTH_LONG).show()
-            return@registerForActivityResult
-        }
-        val peer = AirBridgeEngine.status.peerName ?: "the Mac"
-        startActivity(CodeActivity.sendIntent(this, started.sessionId, started.code, peer, opened.name, opened.size))
+    private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        for (u in uris) if (u !in picked) picked.add(u)
+        if (picked.isNotEmpty()) showPickedDialog()
+    }
+
+    // NEW: right below pickFiles
+    private val pickMedia = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(Limits.MAX_FILES)
+    ) { uris ->
+        for (u in uris) if (u !in picked && picked.size < Limits.MAX_FILES) picked.add(u)
+        if (picked.isNotEmpty()) showPickedDialog()
+    }
+
+    private fun displayName(uri: Uri): String = try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+    } catch (_: Exception) { null } ?: (uri.lastPathSegment ?: "file")
+
+    private fun showPickedDialog() {
+        val names = picked.joinToString("\n") { "• " + displayName(it) }
+        val canAddMore = picked.size < Limits.MAX_FILES
+        val builder = AlertDialog.Builder(this)
+            .setTitle("${picked.size} of ${Limits.MAX_FILES} files selected")
+            .setMessage(names)
+            .setCancelable(false)
+            .setPositiveButton("Send") { _, _ ->
+                val list = ArrayList(picked)
+                picked.clear()
+                FileSource.offer(this, list)?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+            }
+            .setNegativeButton("Cancel") { _, _ -> picked.clear() }
+        if (canAddMore) builder.setNeutralButton("Add more") { _, _ -> chooseSource() }
+        builder.show()
+    }
+
+    private fun chooseSource() {
+        AlertDialog.Builder(this)
+            .setItems(arrayOf("Photos and videos", "Other files")) { _, which ->
+                if (which == 0) {
+                    pickMedia.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                    )
+                } else {
+                    pickFiles.launch(arrayOf("*/*"))
+                }
+            }
+            .show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -118,7 +150,10 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
             if (swPower.isChecked) turnOn() else AirBridgeService.stop(this)
         }
 
-        btnSend.setOnClickListener { pickFile.launch(arrayOf("*/*")) }
+        btnSend.setOnClickListener {
+            picked.clear()
+            chooseSource()
+        }
         btnCancelTransfer.setOnClickListener { AirBridgeEngine.current?.cancelTransfer() }
 
         setupLogSection()

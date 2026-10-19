@@ -38,12 +38,12 @@ import CryptoKit
 final class FileTransferClient {
 
     struct Job {
-        let sessionID: String       // 32 hex characters, from the OFFER
+        let sessionID: String
         let weAreSender: Bool
-        let fileName: String        // name from the OFFER
-        let fileSize: Int64         // size from the OFFER, used for the size check
-        let sourceURL: URL?         // only needed when sending
-        let keys: AirBridgeCrypto.SessionKeys   // session keys derived when the offer was made
+        let files: [OfferFile]      // names and sizes from the OFFER
+        let sources: [URL]          // only when sending, same order as files
+        let keys: AirBridgeCrypto.SessionKeys
+        var totalSize: Int64 { files.reduce(0) { $0 + $1.size } }
     }
 
     var onLog: (String) -> Void = { _ in }
@@ -105,6 +105,7 @@ final class FileTransferClient {
 
     private func runBlocking(host: String, port: UInt16, job: Job) throws -> String {
         linkLost = false
+        perfReset()
         let id = try sessionBytes(job.sessionID)
 
         // Mac sends with k_data_m2p, receives with k_data_p2m (section 8.2).
@@ -121,64 +122,83 @@ final class FileTransferClient {
             throw TransferError(message: "The phone's session id does not match")
         }
 
-        return job.weAreSender ? try sendFile(job) : try receiveFile(job)
+        return job.weAreSender ? try sendFiles(job) : try receiveFiles(job)
     }
 
     // MARK: Mac SENDS
 
-    private func sendFile(_ job: Job) throws -> String {
-        guard let url = job.sourceURL else {
-            throw TransferError(message: "No file was selected on the Mac")
+    private func sendFiles(_ job: Job) throws -> String {
+        guard job.sources.count == job.files.count else {
+            throw TransferError(message: "No files were selected on the Mac")
         }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+        let meter = Meter(total: job.totalSize, report: onProgress)
+        var sent: Int64 = 0
 
-        let meter = Meter(total: job.fileSize, report: onProgress)
-        var hasher = SHA256()
-        var total: Int64 = 0
+        for (index, file) in job.files.enumerated() {
+            let handle: FileHandle
+            do {
+                handle = try FileHandle(forReadingFrom: job.sources[index])
+            } catch {
+                try? sendFrame(.abort, Data("could not read a file".utf8))
+                throw TransferError(message: "Could not read \"\(file.name)\": \(error.localizedDescription)")
+            }
+            defer { try? handle.close() }
 
-        while true {
-            let chunk = try handle.read(upToCount: FileTransferClient.chunkSize) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-            try sendFrame(.data, chunk)
-            total += Int64(chunk.count)
-            meter.update(total)
+            var hasher = SHA256()
+            var fileTotal: Int64 = 0
+            while true {
+                let chunk = try handle.read(upToCount: FileTransferClient.chunkSize) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+                try sendFrame(.data, chunk)
+                fileTotal += Int64(chunk.count)
+                sent += Int64(chunk.count)
+                meter.update(sent)
+                perfTick(bytes:sent)
+            }
+            guard fileTotal == file.size else {
+                try? sendFrame(.abort, Data("file size changed".utf8))
+                throw TransferError(message: "\"\(file.name)\" changed while sending: read \(fileTotal) bytes, expected \(file.size)")
+            }
+            // END = this file's size (8 bytes) || its SHA-256 (32 bytes)
+            try sendFrame(.end, AirBridgeCrypto.endBody(size: UInt64(fileTotal), sha256: Data(hasher.finalize())))
         }
+        let summary = meter.finish(sent)
 
-        guard total == job.fileSize else {
-            try? sendFrame(.abort, Data("file size changed".utf8))
-            throw TransferError(message: "The file changed while sending: read \(total) bytes, expected \(job.fileSize)")
-        }
-
-        // END = size (8 bytes) || SHA-256 (32 bytes)
-        let digest = Data(hasher.finalize())
-        try sendFrame(.end, AirBridgeCrypto.endBody(size: UInt64(total), sha256: digest))
-        let summary = meter.finish(total)
-
-        // The phone checks size and hash and tells us the result.
         let (type, body) = try receiveFrame()
         guard type == .result, let code = body.first else {
             throw TransferError(message: "The phone sent no result")
         }
         switch code {
-        case 0: return "Sent \"\(job.fileName)\": \(summary)"
+        case 0: return "Sent \(job.files.count) file(s): \(summary)"
         case 1: throw TransferError(message: "The phone's size check failed")
         case 3: throw TransferError(message: "The phone's integrity check (SHA-256) failed")
-        default: throw TransferError(message: "The phone could not save the file")
+        default: throw TransferError(message: "The phone could not save a file")
         }
     }
 
     // MARK: Mac RECEIVES
 
-    private func receiveFile(_ job: Job) throws -> String {
+    private func receiveFiles(_ job: Job) throws -> String {
         guard let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
             throw TransferError(message: "Could not find the Downloads folder")
         }
-        let finalURL = uniqueURL(in: downloads, name: sanitize(job.fileName))
-        let partURL = finalURL.appendingPathExtension("airbridge-part")   // hidden-ish until complete
+        let meter = Meter(total: job.totalSize, report: onProgress)
+        var received: Int64 = 0
+        for file in job.files {
+            received += try receiveOne(file, into: downloads, meter: meter, base: received)
+        }
+        try sendFrame(.result, Data([0]))
+        return "Received \(job.files.count) file(s) into Downloads: \(meter.finish(received))"
+    }
+
+    /// DATA frames until END for ONE file. Checks size and SHA-256, then moves it into place.
+    private func receiveOne(_ file: OfferFile, into downloads: URL, meter: Meter, base: Int64) throws -> Int64 {
+        let finalURL = uniqueURL(in: downloads, name: sanitize(file.name))
+        let partURL = finalURL.appendingPathExtension("airbridge-part")
 
         guard FileManager.default.createFile(atPath: partURL.path, contents: nil) else {
+            try? sendFrame(.result, Data([2]))
             throw TransferError(message: "Could not create a file in Downloads (is access allowed?)")
         }
         let handle = try FileHandle(forWritingTo: partURL)
@@ -188,9 +208,8 @@ final class FileTransferClient {
             if !success { try? FileManager.default.removeItem(at: partURL) }   // never keep a partial file
         }
 
-        let meter = Meter(total: job.fileSize, report: onProgress)
         var hasher = SHA256()
-        var received: Int64 = 0
+        var got: Int64 = 0
         var endSize: Int64 = -1
         var endHash: Data?
 
@@ -198,18 +217,18 @@ final class FileTransferClient {
             let (type, body) = try receiveFrame()
             switch type {
             case .data:
-                received += Int64(body.count)
-                guard received <= job.fileSize else {
-                    throw TransferError(message: "The phone sent more data than it offered")
+                got += Int64(body.count)
+                guard got <= file.size else {
+                    throw TransferError(message: "The phone sent more data than it offered for \"\(file.name)\"")
                 }
-                do {
-                    try handle.write(contentsOf: body)
-                } catch {
+                do { try handle.write(contentsOf: body) }
+                catch {
                     try? sendFrame(.result, Data([2]))
                     throw TransferError(message: "Could not write the file: \(error.localizedDescription)")
                 }
                 hasher.update(data: body)
-                meter.update(received)
+                meter.update(base + got)
+                perfTick(bytes:base+got)
             case .end:
                 guard let parsed = AirBridgeCrypto.parseEndBody(body) else {
                     throw TransferError(message: "Bad END frame (\(body.count) bytes)")
@@ -225,22 +244,17 @@ final class FileTransferClient {
         }
         try handle.close()
 
-        // (a) bytes received = size from the OFFER, (b) END size = bytes received.
-        guard received == job.fileSize, endSize == received else {
+        guard got == file.size, endSize == got else {
             try? sendFrame(.result, Data([1]))
-            throw TransferError(message: "Size check failed: received \(received) bytes, expected \(job.fileSize)")
+            throw TransferError(message: "Size check failed on \"\(file.name)\": received \(got) bytes, expected \(file.size)")
         }
-        // (c) the SHA-256 we computed = the one the phone sent.
-        let computed = Data(hasher.finalize())
-        guard let expectedHash = endHash, computed == expectedHash else {
+        guard let expected = endHash, Data(hasher.finalize()) == expected else {
             try? sendFrame(.result, Data([3]))
-            throw TransferError(message: "Integrity check failed: the file's SHA-256 does not match")
+            throw TransferError(message: "Integrity check failed on \"\(file.name)\"")
         }
-
         try FileManager.default.moveItem(at: partURL, to: finalURL)
         success = true
-        try sendFrame(.result, Data([0]))
-        return "Received \"\(finalURL.lastPathComponent)\" into Downloads: \(meter.finish(received))"
+        return got
     }
 
     // MARK: - Connection
@@ -349,7 +363,10 @@ final class FileTransferClient {
             sendError = error
             semaphore.signal()
         })
-        if semaphore.wait(timeout: .now() + FileTransferClient.idleTimeout) == .timedOut {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let timedOut = semaphore.wait(timeout: .now() + FileTransferClient.idleTimeout) == .timedOut
+        netWaitNs += DispatchTime.now().uptimeNanoseconds - t0
+        if timedOut {
             conn.cancel()
             throw TransferError(message: "Timed out while sending")
         }
@@ -370,10 +387,17 @@ final class FileTransferClient {
             receiveError = error
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + FileTransferClient.idleTimeout) == .timedOut {
+
+        // --- changed: time how long we sit waiting for the network ---
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let timedOut = semaphore.wait(timeout: .now() + FileTransferClient.idleTimeout) == .timedOut
+        netWaitNs += DispatchTime.now().uptimeNanoseconds - t0
+        if timedOut {
             conn.cancel()
             throw TransferError(message: "Timed out: nothing from the phone for \(Int(FileTransferClient.idleTimeout)) s")
         }
+        // --- end of change ---
+
         if linkLost { throw TransferError(message: "Lost the connection to the phone (its Wi-Fi network went away)") }
         if let receiveError = receiveError { throw TransferError(message: "Receive failed: \(receiveError)") }
         guard let data = result, data.count == count else {
@@ -381,7 +405,7 @@ final class FileTransferClient {
         }
         return data
     }
-
+    
     /// Returns (type, body). The body does not include the type byte.
     /// Any frame that fails to decrypt ends the transfer (section 8.2).
     private func receiveFrame() throws -> (AirBridgeCrypto.FrameType, Data) {
@@ -440,6 +464,8 @@ final class FileTransferClient {
         let report: (Int64, Int64, Double) -> Void
         private let start = DispatchTime.now().uptimeNanoseconds
         private var lastReport: UInt64 = 0
+        private var lastDone: Int64 = 0
+        private var smoothed: Double = 0
 
         init(total: Int64, report: @escaping (Int64, Int64, Double) -> Void) {
             self.total = total
@@ -449,22 +475,46 @@ final class FileTransferClient {
         func update(_ done: Int64) {
             let now = DispatchTime.now().uptimeNanoseconds
             if now - lastReport < 250_000_000 { return }
+            let dt = Double(now - (lastReport == 0 ? start : lastReport)) / 1e9
+            let instant = dt > 0 ? Double(done - lastDone) / dt : 0
+            smoothed = smoothed == 0 ? instant : smoothed * 0.7 + instant * 0.3
             lastReport = now
-            report(done, total, rate(done, now))
+            lastDone = done
+            report(done, total, smoothed)          // current speed, not the average
         }
 
         func finish(_ done: Int64) -> String {
             let now = DispatchTime.now().uptimeNanoseconds
-            let r = rate(done, now)
-            report(done, total, r)
             let seconds = Double(now - start) / 1e9
-            return String(format: "%.1f MB in %.1f s = %.1f MB/s (%.0f Mbit/s)",
-                          Double(done) / 1e6, seconds, r / 1e6, r * 8 / 1e6)
-        }
-
-        private func rate(_ done: Int64, _ now: UInt64) -> Double {
-            let seconds = Double(now - start) / 1e9
-            return seconds > 0 ? Double(done) / seconds : 0
+            let avg = seconds > 0 ? Double(done) / seconds : 0
+            report(done, total, smoothed)
+            return String(format: "%.1f MB in %.1f s = %.1f MB/s average (%.0f Mbit/s)",
+                          Double(done) / 1e6, seconds, avg / 1e6, avg * 8 / 1e6)
         }
     }
+    
+    //testing for which side is decreasing the speed
+    private var netWaitNs: UInt64 = 0
+    private var perfLast: UInt64 = 0
+    private var perfLastWait: UInt64 = 0
+    private var perfLastBytes: Int64 = 0
+
+    private func perfReset() {
+        netWaitNs = 0
+        perfLast = DispatchTime.now().uptimeNanoseconds
+        perfLastWait = 0
+        perfLastBytes = 0
+    }
+
+    private func perfTick(bytes: Int64) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now - perfLast >= 2_000_000_000 else { return }
+        let dt = Double(now - perfLast) / 1e9
+        let waited = Double(netWaitNs - perfLastWait) / 1e9
+        let rate = Double(bytes - perfLastBytes) / dt / 1e6
+        onLog(String(format: "PERF: %.1f MB/s now, %.0f%% of the time waiting on the network", rate, waited / dt * 100))
+        perfLast = now; perfLastWait = netWaitNs; perfLastBytes = bytes
+    }
+    
+    
 }

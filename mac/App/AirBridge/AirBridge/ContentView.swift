@@ -9,7 +9,7 @@ import AppKit
 enum DebugLog {
     /// MASTER SWITCH. Set to false to remove the debug log completely:
     /// nothing is recorded and the log section disappears from the window.
-    static let enabled = false
+    static let enabled = true
 }
 
 // MARK: - Framing (PROTOCOL.md section 3.6)
@@ -35,7 +35,7 @@ final class Reassembler {
     private var msgId: UInt8?
     private var lastChunkAt = Date()
     private var chunkCount = 0
-    static let maxMessage = 4096
+    static let maxMessage = 8192
 
     func feed(_ chunk: Data) -> (Data, Int)? {
         guard chunk.count >= 2 else { return nil }
@@ -81,20 +81,27 @@ struct Phone: Identifiable {
     var rssi: Int
 }
 
+struct OfferFile: Equatable {
+    let name: String
+    let size: Int64
+}
+
 struct IncomingOffer: Identifiable {
     let id: String
     let peerName: String
-    let fileName: String
-    let fileSize: Int64
-    let code: String            // [v2] 6-digit verification code, like "308 834"
+    let files: [OfferFile]
+    let code: String
+    var totalSize: Int64 { files.reduce(0) { $0 + $1.size } }
 }
 
 private struct Session {
     let id: String
     let weAreSender: Bool
-    let fileName: String
-    let fileSize: Int64
-    let keys: AirBridgeCrypto.SessionKeys      // [v2]
+    let files: [OfferFile]
+    let keys: AirBridgeCrypto.SessionKeys
+    // keeps the existing logs working
+    var fileName: String { files.count == 1 ? files[0].name : "\(files.count) files" }
+    var fileSize: Int64 { files.reduce(0) { $0 + $1.size } }
 }
 
 // MARK: - BLE & Wi-Fi Client
@@ -104,6 +111,9 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     static let serviceUUID = CBUUID(string: "2404E667-EF4A-494D-9C62-45DE662E15DC")
     static let writeUUID   = CBUUID(string: "FC77AB21-A670-445B-A584-5F7B4687145D")  // Control In
     static let notifyUUID  = CBUUID(string: "7A0783EE-0089-4B4D-889A-BBA43330B3E4")  // Control Out
+    static let maxFiles = 10
+    static let maxNameLength = 100
+    static let maxFileSize: Int64 = 1 << 50
 
     // [TEST] true = force tiny 18-byte chunks. The sealed "hotspot" message is ~250 bytes,
     // so false is much quicker. Set to true only to exercise chunking.
@@ -160,7 +170,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
     private var linkStarted = false
     private var scanAfterDisconnect = false
-    private var offeredURL: URL?
+    private var offeredURLs: [URL] = []
     private var linkTimeoutItem: DispatchWorkItem?
     @Published var progress: Double = 0
     @Published var progressText = ""
@@ -677,7 +687,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         session = nil
         incomingOffer = nil        // closes the Incoming file / Security code dialogs
         senderCode = nil           // closes the sender's code sheet
-        offeredURL = nil
+        offeredURLs = []
         
         if notifyPhone, let job = linkJob {
             sendError(job.sessionID, code: "CANCELLED", msg: "The Mac cancelled the transfer")
@@ -723,7 +733,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         sendError(job.sessionID, code: "CANCELLED", msg: "The Mac cancelled the transfer")
 
         transfer.cancel()                 // sends ABORT and closes the TCP connection if it is open
-        offeredURL = nil
+        offeredURLs = []
         clearLink()                       // closes the progress row, linkActive becomes false
         progress = 0
         progressText = ""
@@ -842,17 +852,35 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     // MARK: BLE Actions & Timeouts
 
-    func offerFile(_ url: URL) {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
-        guard size > 0 else {
-            addLog("Can't offer: the file is empty or unreadable")
+    func offerFiles(_ urls: [URL]) {
+        guard canOffer, session == nil, linkJob == nil, let own = ownKey, let pub = peerPub else {
+            addLog("Not ready to send (no phone connected, or a transfer is running)")
+            NSSound.beep()
             return
         }
-        guard ready, peerHello, session == nil, linkJob == nil, let own = ownKey, let pub = peerPub else { return }
+        guard !urls.isEmpty else { return }
+        guard urls.count <= GattClient.maxFiles else {
+            rejectSelection("You can send up to \(GattClient.maxFiles) files at a time (you chose \(urls.count)).")
+            return
+        }
+
+        var files: [OfferFile] = []
+        for url in urls {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                rejectSelection("\"\(url.lastPathComponent)\" is not a regular file. Folders are not supported.")
+                return
+            }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            guard size > 0 else {
+                rejectSelection("\"\(url.lastPathComponent)\" is empty or unreadable.")
+                return
+            }
+            files.append(OfferFile(name: String(url.lastPathComponent.prefix(GattClient.maxNameLength)), size: size))
+        }
 
         let id = GattClient.newSessionID()
-        // [v2] derive the keys and the code as soon as the offer exists (section 9.3, 9.4)
         let keys: AirBridgeCrypto.SessionKeys
         do {
             keys = try AirBridgeCrypto.deriveSession(sessionId: id, own: own, peerPublic: pub, weAreMac: true)
@@ -861,12 +889,27 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             return
         }
 
-        offeredURL = url
-        session = Session(id: id, weAreSender: true, fileName: url.lastPathComponent, fileSize: size, keys: keys)
+        offeredURLs = urls
+        session = Session(id: id, weAreSender: true, files: files, keys: keys)
         senderCode = keys.code
         armTimeout(sessionID: id, seconds: GattClient.offerTimeout, weAreSender: true)
-        addLog("TX OFFER: \"\(url.lastPathComponent)\" (\(sizeText(size))), code \(keys.code). Waiting 30s...")
-        sendJSON(["t": "offer", "session_id": id, "file_name": url.lastPathComponent, "file_size": size])
+        let total = files.reduce(Int64(0)) { $0 + $1.size }
+        addLog("TX OFFER: \(files.count) file(s), \(sizeText(total)), code \(keys.code). Waiting 30s...")
+        let list: [[String: Any]] = files.map { ["n": $0.name, "s": $0.size] }
+        sendJSON(["t": "offer", "session_id": id, "files": list])
+    }
+
+    private func rejectSelection(_ text: String) {
+        addLog(text)
+        NSSound.beep()
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Can't send this"
+            alert.informativeText = text
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
     }
 
     func respond(accept: Bool) {
@@ -885,8 +928,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             sendJSON(["t": "accept", "session_id": s.id])
             addLog("ACCEPTED \"\(s.fileName)\". Waiting for Hotspot credentials...")
             linkJob = FileTransferClient.Job(sessionID: s.id, weAreSender: false,
-                                             fileName: s.fileName, fileSize: s.fileSize, sourceURL: nil,
-                                             keys: s.keys)
+                                             files: s.files, sources: [], keys: s.keys)
             armLinkTimeout()
         } else {
             sendJSON(["t": "reject", "session_id": s.id, "reason": "declined"])
@@ -900,7 +942,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         cancelTimeout()
         session = nil
         senderCode = nil
-        offeredURL = nil
+        offeredURLs = []
         sendJSON(["t": "reject", "session_id": s.id, "reason": "cancelled"])
         addLog("You cancelled the offer \"\(s.fileName)\"")
     }
@@ -1030,8 +1072,6 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     private func handleOffer(_ object: [String: Any]) {
         let sid = object["session_id"] as? String ?? ""
-        let fileName = String((object["file_name"] as? String ?? "?").prefix(120))
-        let size = (object["file_size"] as? NSNumber)?.int64Value ?? 0
 
         guard peerHello, let own = ownKey, let pub = peerPub else {
             sendError(sid, code: "BAD_STATE", msg: "Send HELLO first")
@@ -1046,8 +1086,11 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             sendError(sid, code: "BAD_SESSION", msg: "session_id must be 32 lowercase hex characters")
             return
         }
+        guard let files = GattClient.parseOfferFiles(object) else {
+            sendError(sid, code: "BAD_OFFER", msg: "An offer must list 1 to \(GattClient.maxFiles) files, each with a name and a size")
+            return
+        }
 
-        // [v2] derive the keys and the code now, so the code can be shown before the user answers
         let keys: AirBridgeCrypto.SessionKeys
         do {
             keys = try AirBridgeCrypto.deriveSession(sessionId: sid, own: own, peerPublic: pub, weAreMac: true)
@@ -1057,10 +1100,23 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             return
         }
 
-        session = Session(id: sid, weAreSender: false, fileName: fileName, fileSize: size, keys: keys)
+        session = Session(id: sid, weAreSender: false, files: files, keys: keys)
         armTimeout(sessionID: sid, seconds: GattClient.receiverExpiry, weAreSender: false)
-        incomingOffer = IncomingOffer(id: sid, peerName: peerName, fileName: fileName, fileSize: size, code: keys.code)
-        addLog("RX OFFER: \"\(fileName)\", code \(keys.code)")
+        incomingOffer = IncomingOffer(id: sid, peerName: peerName, files: files, code: keys.code)
+        addLog("RX OFFER: \(files.count) file(s), code \(keys.code)")
+    }
+
+    private static func parseOfferFiles(_ object: [String: Any]) -> [OfferFile]? {
+        guard let list = object["files"] as? [[String: Any]],
+              (1...maxFiles).contains(list.count) else { return nil }
+        var out: [OfferFile] = []
+        for f in list {
+            guard let name = f["n"] as? String, !name.isEmpty,
+                  let size = (f["s"] as? NSNumber)?.int64Value,
+                  size >= 0, size <= maxFileSize else { return nil }
+            out.append(OfferFile(name: String(name.prefix(120)), size: size))
+        }
+        return out
     }
 
     private func armLinkTimeout() {
@@ -1086,8 +1142,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         session = nil
         senderCode = nil
         linkJob = FileTransferClient.Job(sessionID: sid, weAreSender: true,
-                                         fileName: s.fileName, fileSize: s.fileSize, sourceURL: offeredURL,
-                                         keys: s.keys)
+                                         files: s.files, sources: offeredURLs, keys: s.keys)
         armLinkTimeout()
         addLog("ACCEPTED. Phone is setting up SoftAP...")
     }
@@ -1205,6 +1260,12 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             }
 
             self.addLog("TRANSFER: connecting to \(host):\(port)")
+            let monitor = Timer(timeInterval: 2, repeats: true) { [weak self] t in
+                guard let self = self, self.linkActive,
+                      let i = CWWiFiClient.shared().interface() else { t.invalidate(); return }
+                self.addLog("LINK: \(i.transmitRate()) Mbit/s, rssi \(i.rssiValue()) dBm, ch \(i.wlanChannel()?.channelNumber ?? 0), \(i.wlanChannel()?.channelBand.rawValue ?? 0)")
+            }
+            RunLoop.main.add(monitor, forMode: .common)
             self.transfer.run(host: host, port: UInt16(port), job: job) { [weak self] ok, message in
                 guard let self = self else { return }
                 self.addLog(ok ? "TRANSFER OK: \(message)" : "TRANSFER FAILED: \(message)")
@@ -1247,16 +1308,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     /// A file chosen in Finder. The app checks everything again; the extension is not trusted.
-    func offerFromFinder(_ url: URL) {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
-            addLog("Finder: that is not a regular file"); NSSound.beep(); return
-        }
-        guard canOffer else {
-            addLog("Finder: not ready to send (no phone connected, or a transfer is running)"); NSSound.beep(); return
-        }
-        offerFile(url)
-    }
+    func offerFromFinder(_ urls: [URL]) { offerFiles(urls) }
 
     func prepareToQuit() {
         transfer.cancel()
@@ -1278,12 +1330,13 @@ struct ContentView: View {
     @ObservedObject private var client = GattClient.shared
     @AppStorage("show_log") private var showLog = true
 
-    private func pickFile() -> URL? {
+    private func pickFiles() -> [URL] {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        return panel.runModal() == .OK ? panel.url : nil
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose up to \(GattClient.maxFiles) files"
+        return panel.runModal() == .OK ? panel.urls : []
     }
 
     private var scanBinding: Binding<Bool> {
@@ -1365,8 +1418,9 @@ struct ContentView: View {
 
     @ViewBuilder private var sendSection: some View {
         if client.connectedID != nil {
-            Button("Send a file to \(client.connectedName ?? "the phone")") {
-                if let url = pickFile() { client.offerFile(url) }
+            Button("Send files to \(client.connectedName ?? "the phone")") {
+                let urls = pickFiles()
+                if !urls.isEmpty { client.offerFiles(urls) }
             }
             .buttonStyle(.pill(.secondary))
             .disabled(!client.canOffer)

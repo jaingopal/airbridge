@@ -44,8 +44,11 @@ object Notifications {
         manager.createNotificationChannel(
             NotificationChannel(CH_OFFER, "Incoming files", NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "Asks you before a file is received"
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                enableVibration(true)
             }
         )
+
         manager.createNotificationChannel(
             NotificationChannel(CH_RESULT, "Transfer results", NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "Tells you when a transfer is finished or failed"
@@ -122,9 +125,18 @@ object Notifications {
                 .putExtra(OfferActionReceiver.EXTRA_SESSION, offer.sessionId),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val size = Formatter.formatFileSize(context, offer.fileSize)
-        val title = "${offer.peerName} wants to send a file"
-        val detail = "${offer.fileName} ($size)"
+
+        val dismissed = PendingIntent.getBroadcast(
+            context, 12,
+            Intent(context, OfferActionReceiver::class.java)
+                .setAction(OfferActionReceiver.ACTION_DISMISSED)
+                .putExtra(OfferActionReceiver.EXTRA_SESSION, offer.sessionId),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val size = Formatter.formatFileSize(context, offer.totalSize)
+        val title = if (offer.files.size > 1) "${offer.peerName} wants to send ${offer.files.size} files"
+                    else "${offer.peerName} wants to send a file"
+        val detail = "${offer.title} ($size)"
 
         // Buttons live inside the notification itself, so they show even when it is collapsed.
         val view = RemoteViews(context.packageName, R.layout.notification_offer).apply {
@@ -141,9 +153,13 @@ object Notifications {
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(view)
             .setCustomBigContentView(view)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(false)
+            .setDeleteIntent(dismissed)          // fires only when the USER swipes it away
             .setTimeoutAfter(45_000)
             .setContentIntent(codeScreen)
             .build()
@@ -183,12 +199,15 @@ object Notifications {
 class OfferActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_DECLINE = "com.jaingopal.airbridge.action.DECLINE"
+        const val ACTION_DISMISSED = "com.jaingopal.airbridge.action.OFFER_DISMISSED"
         const val EXTRA_SESSION = "session"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != ACTION_DECLINE) return
         val sessionId = intent.getStringExtra(EXTRA_SESSION) ?: return
-        AirBridgeEngine.current?.respond(sessionId, false)
+        when (intent.action) {
+            ACTION_DECLINE -> AirBridgeEngine.current?.respond(sessionId, false)
+            ACTION_DISMISSED -> AirBridgeEngine.current?.restoreOfferNotification(sessionId)  // swiped away: bring it back
+        }
     }
 }

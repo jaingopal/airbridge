@@ -23,43 +23,26 @@ class ShareActivity : Activity() {
     }
 
     private fun handle(intent: Intent) {
-        val uri = sharedUri(intent)
-        if (uri == null) {
-            toast("There is no file to send")
-            return
-        }
-
-        val engine = AirBridgeEngine.current
-        if (engine == null) {
-            toast("AirBridge is off. Turn it on from Quick Settings or the app.")
-            return
-        }
-
-        // Open the file NOW. The permission to read a shared file ends when this screen closes.
-        val opened = FileSource.open(this, uri)
-        if (opened == null) {
-            toast("Can't read that file")
-            return
-        }
-
-        val started = engine.offerFile(opened.fd, opened.name, opened.size)
-        if (started == null) {
-            opened.fd.close()
-            toast("No Mac is connected, or another transfer is running")
-            return
-        }
-
-        val peer = AirBridgeEngine.status.peerName ?: "the Mac"
-        startActivity(CodeActivity.sendIntent(this, started.sessionId, started.code, peer, opened.name, opened.size))
+        FileSource.offer(this, sharedUris(intent))?.let { toast(it) }
     }
 
-    private fun sharedUri(intent: Intent): Uri? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun sharedUris(intent: Intent): List<Uri> {
+        if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java) ?: emptyList()
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
+            }
+        }
+        val one = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         } else {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
         }
+        return listOfNotNull(one)
+    }
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 }

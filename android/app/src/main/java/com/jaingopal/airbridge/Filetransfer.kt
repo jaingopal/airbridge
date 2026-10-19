@@ -53,13 +53,14 @@ class FileTransfer(
     private val onFinished: (sessionId: String, success: Boolean, message: String) -> Unit
 ) {
     class Expected(
-        val sessionId: String,          // 32 hex characters
+        val sessionId: String,
         val weAreSender: Boolean,
-        val fileName: String,           // name from the OFFER
-        val fileSize: Long,             // size from the OFFER, used for the size check
-        val sourceFd: ParcelFileDescriptor?,    // only needed when sending: the file, already open
-        val keys: AirBridgeCrypto.SessionKeys   // session keys from GattServer
-    )
+        val files: List<OfferFile>,                       // names and sizes from the OFFER
+        val sourceFds: List<ParcelFileDescriptor>?,       // only when sending: same order, already open
+        val keys: AirBridgeCrypto.SessionKeys
+    ) {
+        val totalSize: Long get() = files.sumOf { it.size }
+    }
 
     private class TransferException(message: String) : Exception(message)
 
@@ -147,7 +148,7 @@ class FileTransfer(
             activeLink = link
             onLog("TCP: Mac authenticated from ${link.socket.inetAddress.hostAddress}")
 
-            message = if (exp.weAreSender) sendFile(exp, link) else receiveFile(exp, link)
+            message = if (exp.weAreSender) sendFiles(exp, link) else receiveFiles(exp, link)
             ok = true
         } catch (e: SocketTimeoutException) {
             message = "Timed out: nothing from the Mac for too long"
@@ -214,98 +215,105 @@ class FileTransfer(
 
     // ------------------------------------------------------------------ phone SENDS
 
-    private fun sendFile(exp: Expected, link: Link): String {
+    private fun sendFiles(exp: Expected, link: Link): String {
+        val fds = exp.sourceFds?.takeIf { it.size == exp.files.size }
+            ?: throw TransferException("No files were selected on the phone")
         val output = link.output
         val coder = link.coder
-        val fd = exp.sourceFd ?: throw TransferException("No file was selected on the phone")
-        val source = ParcelFileDescriptor.AutoCloseInputStream(fd)      // closing it closes the file too
-
-        val meter = Meter(exp.fileSize)
+        val meter = Meter(exp.totalSize)
         val buffer = ByteArray(CHUNK_SIZE)
-        val digest = MessageDigest.getInstance("SHA-256")
-        var total = 0L
+        var sent = 0L
 
-        source.use { stream ->
-            while (true) {
-                val n = stream.read(buffer)
-                if (n < 0) break
-                if (n == 0) continue
-                digest.update(buffer, 0, n)
-                writeFrame(output, coder, TYPE_DATA, buffer, 0, n)
-                total += n
-                meter.update(total)
+        exp.files.forEachIndexed { i, file ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            var fileTotal = 0L
+            ParcelFileDescriptor.AutoCloseInputStream(fds[i]).use { stream ->
+                while (true) {
+                    val n = stream.read(buffer)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    digest.update(buffer, 0, n)
+                    writeFrame(output, coder, TYPE_DATA, buffer, 0, n)
+                    fileTotal += n
+                    sent += n
+                    meter.update(sent)
+                }
             }
-        }
-
-        if (total != exp.fileSize) {
-            try {
-                writeFrame(output, coder, TYPE_ABORT, "file size changed".toByteArray())
-                output.flush()
-            } catch (_: Exception) {
+            if (fileTotal != file.size) {
+                try {
+                    writeFrame(output, coder, TYPE_ABORT, "file size changed".toByteArray())
+                    output.flush()
+                } catch (_: Exception) {}
+                throw TransferException("\"${file.name}\" changed while sending: read $fileTotal bytes, expected ${file.size}")
             }
-            throw TransferException("The file changed while sending: read $total bytes, expected ${exp.fileSize}")
+            // END = this file's size (8 bytes) || its SHA-256 (32 bytes)
+            writeFrame(output, coder, TYPE_END, ByteBuffer.allocate(40).putLong(fileTotal).put(digest.digest()).array())
         }
-
-        // END = size (8 bytes) || SHA-256 (32 bytes)
-        val endBody = ByteBuffer.allocate(40).putLong(total).put(digest.digest()).array()
-        writeFrame(output, coder, TYPE_END, endBody)
         output.flush()
-        val summary = meter.finish(total)
+        val summary = meter.finish(sent)
 
-        // The Mac checks size and hash and tells us the result.
         val (type, body) = readFrame(link.input, coder)
         if (type != TYPE_RESULT || body.isEmpty()) throw TransferException("The Mac sent no result")
         return when (body[0].toInt()) {
-            RESULT_OK -> "Sent \"${exp.fileName}\": $summary"
+            RESULT_OK -> "Sent ${exp.files.size} file(s): $summary"
             RESULT_SIZE_MISMATCH -> throw TransferException("The Mac's size check failed")
             RESULT_HASH_MISMATCH -> throw TransferException("The Mac's integrity check (SHA-256) failed")
-            else -> throw TransferException("The Mac could not save the file")
+            else -> throw TransferException("The Mac could not save a file")
         }
     }
 
     // ------------------------------------------------------------------ phone RECEIVES
 
-    private fun receiveFile(exp: Expected, link: Link): String {
-        val input = link.input
-        val output = link.output
-        val coder = link.coder
-
+    private fun receiveFiles(exp: Expected, link: Link): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             throw TransferException("Receiving files needs Android 10 or newer")
         }
-        val resolver = context.contentResolver
-        val name = sanitizeFileName(exp.fileName)
+        val meter = Meter(exp.totalSize)
+        var received = 0L
+        for (file in exp.files) {
+            received += receiveOne(link, file, meter, received)
+        }
+        writeFrame(link.output, link.coder, TYPE_RESULT, byteArrayOf(RESULT_OK.toByte()))
+        link.output.flush()
+        return "Received ${exp.files.size} file(s) into Downloads/AirBridge: ${meter.finish(received)}"
+    }
 
-        // MediaStore puts the file in Downloads/AirBridge, and renames it ("name (1).ext") if it already exists.
+    /** ONE file: DATA frames until END, then the size and SHA-256 checks. Returns the bytes received. */
+    private fun receiveOne(link: Link, file: OfferFile, meter: Meter, base: Long): Long {
+        val input = link.input
+        val output = link.output
+        val coder = link.coder
+        val resolver = context.contentResolver
+        val name = sanitizeFileName(file.name)
+
+        // MediaStore renames the file ("name (1).ext") if it already exists, so nothing is overwritten.
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
             put(MediaStore.Downloads.MIME_TYPE, guessMime(name))
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AirBridge")
-            put(MediaStore.Downloads.IS_PENDING, 1)     // hidden from other apps until it is complete
+            put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: throw TransferException("Could not create the file in Downloads")
+            ?: throw TransferException("Could not create \"$name\" in Downloads")
 
         var success = false
         try {
-            val raw = resolver.openOutputStream(uri)
-                ?: throw TransferException("Could not open the file for writing")
-            val meter = Meter(exp.fileSize)
+            val raw = resolver.openOutputStream(uri) ?: throw TransferException("Could not open the file for writing")
             val digest = MessageDigest.getInstance("SHA-256")
-            var received = 0L
+            var got = 0L
             var endSize = -1L
             var endHash: ByteArray? = null
 
-            BufferedOutputStream(raw, BUFFER).use { file ->
+            BufferedOutputStream(raw, BUFFER).use { out ->
                 while (true) {
                     val (type, body) = readFrame(input, coder)
                     when (type) {
                         TYPE_DATA -> {
-                            received += body.size
-                            if (received > exp.fileSize) throw TransferException("The Mac sent more data than it offered")
-                            file.write(body)
+                            got += body.size
+                            if (got > file.size) throw TransferException("The Mac sent more data than it offered for \"$name\"")
+                            out.write(body)
                             digest.update(body)
-                            meter.update(received)
+                            meter.update(base + got)
                         }
                         TYPE_END -> {
                             if (body.size != 40) throw TransferException("Bad END frame (${body.size} bytes)")
@@ -319,36 +327,29 @@ class FileTransfer(
                 }
             }
 
-            // (a) bytes received = size from the OFFER, (b) END size = bytes received.
-            if (received != exp.fileSize || endSize != received) {
+            if (got != file.size || endSize != got) {
                 writeFrame(output, coder, TYPE_RESULT, byteArrayOf(RESULT_SIZE_MISMATCH.toByte()))
                 output.flush()
-                throw TransferException("Size check failed: received $received bytes, expected ${exp.fileSize}")
+                throw TransferException("Size check failed on \"$name\": received $got bytes, expected ${file.size}")
             }
-            // (c) the SHA-256 we computed = the one the Mac sent.
             val expectedHash = endHash
             if (expectedHash == null || !MessageDigest.isEqual(digest.digest(), expectedHash)) {
                 writeFrame(output, coder, TYPE_RESULT, byteArrayOf(RESULT_HASH_MISMATCH.toByte()))
                 output.flush()
-                throw TransferException("Integrity check failed: the file's SHA-256 does not match")
+                throw TransferException("Integrity check failed on \"$name\"")
             }
 
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
             success = true
-
-            writeFrame(output, coder, TYPE_RESULT, byteArrayOf(RESULT_OK.toByte()))
-            output.flush()
-            return "Received \"$name\" into Downloads/AirBridge: ${meter.finish(received)}"
+            return got
         } catch (e: java.io.IOException) {
             if (e !is SocketTimeoutException && e !is EOFException) {
-                // Probably the disk or the file, not the network: tell the Mac.
                 try {
                     writeFrame(output, coder, TYPE_RESULT, byteArrayOf(RESULT_WRITE_ERROR.toByte()))
                     output.flush()
-                } catch (_: Exception) {
-                }
+                } catch (_: Exception) {}
             }
             throw e
         } finally {
@@ -423,28 +424,30 @@ class FileTransfer(
     private inner class Meter(private val total: Long) {
         private val start = System.nanoTime()
         private var lastReport = 0L
+        private var lastDone = 0L
+        private var smoothed = 0.0
 
         fun update(done: Long) {
             val now = System.nanoTime()
             if (now - lastReport < 250_000_000L) return
+            val since = if (lastReport == 0L) start else lastReport
+            val dt = (now - since) / 1e9
+            val instant = if (dt > 0) (done - lastDone) / dt else 0.0
+            smoothed = if (smoothed == 0.0) instant else smoothed * 0.7 + instant * 0.3
             lastReport = now
-            onProgress(done, total, rate(done, now))
+            lastDone = done
+            onProgress(done, total, smoothed)          // current speed, not the average
         }
 
         fun finish(done: Long): String {
             val now = System.nanoTime()
-            val r = rate(done, now)
-            onProgress(done, total, r)
             val seconds = (now - start) / 1e9
+            val avg = if (seconds > 0) done / seconds else 0.0
+            onProgress(done, total, smoothed)
             return String.format(
-                Locale.US, "%.1f MB in %.1f s = %.1f MB/s (%.0f Mbit/s)",
-                done / 1e6, seconds, r / 1e6, r * 8 / 1e6
+                Locale.US, "%.1f MB in %.1f s = %.1f MB/s average (%.0f Mbit/s)",
+                done / 1e6, seconds, avg / 1e6, avg * 8 / 1e6
             )
-        }
-
-        private fun rate(done: Long, now: Long): Double {
-            val seconds = (now - start) / 1e9
-            return if (seconds > 0) done / seconds else 0.0
         }
     }
 

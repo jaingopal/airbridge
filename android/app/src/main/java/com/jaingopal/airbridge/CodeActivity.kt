@@ -33,8 +33,8 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
         private const val EXTRA_MODE = "mode"
         private const val EXTRA_SESSION = "session"
         private const val EXTRA_PEER = "peer"
-        private const val EXTRA_FILE = "file"
-        private const val EXTRA_SIZE = "size"
+        private const val EXTRA_NAMES = "names"
+        private const val EXTRA_SIZES = "sizes"
         private const val EXTRA_CODE = "code"
         private const val MODE_RECEIVE = "receive"
         private const val MODE_SEND = "send"
@@ -49,23 +49,23 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
 
         /** Opened from the notification when the user taps Accept (or the notification itself). */
         fun receiveIntent(context: Context, offer: AirBridgeEngine.PendingOffer): Intent =
-            base(context, MODE_RECEIVE, offer.sessionId, offer.peerName, offer.fileName, offer.fileSize, offer.code)
+            base(context, MODE_RECEIVE, offer.sessionId, offer.peerName, offer.files, offer.code)
 
-        /** Opened right after the phone made an offer. */
         fun sendIntent(
-            context: Context, sessionId: String, code: String, peerName: String, fileName: String, size: Long
-        ): Intent = base(context, MODE_SEND, sessionId, peerName, fileName, size, code)
+            context: Context, sessionId: String, code: String, peerName: String, files: List<OfferFile>
+        ): Intent = base(context, MODE_SEND, sessionId, peerName, files, code)
 
         private fun base(
-            context: Context, mode: String, sessionId: String, peer: String, file: String, size: Long, code: String
+            context: Context, mode: String, sessionId: String, peer: String, files: List<OfferFile>, code: String
         ): Intent = Intent(context, CodeActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .putExtra(EXTRA_MODE, mode)
             .putExtra(EXTRA_SESSION, sessionId)
             .putExtra(EXTRA_PEER, peer)
-            .putExtra(EXTRA_FILE, file)
-            .putExtra(EXTRA_SIZE, size)
+            .putExtra(EXTRA_NAMES, files.map { it.name }.toTypedArray())
+            .putExtra(EXTRA_SIZES, files.map { it.size }.toLongArray())
             .putExtra(EXTRA_CODE, code)
+            
     }
 
     private var sessionId = ""
@@ -108,8 +108,9 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
         sessionId = i.getStringExtra(EXTRA_SESSION) ?: ""
         val mode = i.getStringExtra(EXTRA_MODE) ?: MODE_RECEIVE
         val peer = i.getStringExtra(EXTRA_PEER) ?: "the other device"
-        val file = i.getStringExtra(EXTRA_FILE) ?: "file"
-        val size = i.getLongExtra(EXTRA_SIZE, 0)
+        val names = i.getStringArrayExtra(EXTRA_NAMES) ?: emptyArray()
+        val sizes = i.getLongArrayExtra(EXTRA_SIZES) ?: LongArray(0)
+        val files = names.indices.map { OfferFile(names[it], sizes.getOrElse(it) { 0L }) }
         val code = i.getStringExtra(EXTRA_CODE) ?: "------"
 
         // Nothing to show if AirBridge was turned off, or the offer has already ended.
@@ -122,7 +123,6 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
         val isReceive = mode == MODE_RECEIVE
         isReceiveMode = isReceive
         if (isReceive) engine.dismissOfferNotification(sessionId)
-        val sizeText = Formatter.formatFileSize(this, size)
         val match = ViewGroup.LayoutParams.MATCH_PARENT
         val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
 
@@ -131,24 +131,19 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
             setPadding(dp(24), dp(26), dp(24), dp(22))
         }
 
-        // Heading
-        root.addView(label(if (isReceive) "INCOMING FILE" else "SENDING FILE", 12f, ACCENT, bold = true, spacing = 0.15f))
+        val what = if (files.size > 1) "FILES" else "FILE"
+        root.addView(label(if (isReceive) "INCOMING $what" else "SENDING $what", 12f, ACCENT, bold = true, spacing = 0.15f))
         root.addView(label(peer, 22f, TEXT, bold = true).apply { setPadding(0, dp(4), 0, dp(16)) })
 
-        // File card
         val fileCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
             background = rounded(CARD, 14)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
         }
-        fileCard.addView(
-            label(file, 15f, TEXT, bold = true).apply {
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            }
-        )
-        fileCard.addView(label(sizeText, 13f, MUTED).apply { setPadding(0, dp(2), 0, 0) })
+        files.forEach { fileCard.addView(fileRow(it.name, Formatter.formatFileSize(this, it.size), bold = false)) }
+        if (files.size > 1) {
+            fileCard.addView(fileRow("Total", Formatter.formatFileSize(this, files.sumOf { it.size }), bold = true))
+        }
         root.addView(fileCard, LinearLayout.LayoutParams(match, wrap))
 
         // Security code
@@ -198,7 +193,33 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
                 LinearLayout.LayoutParams(match, dp(52))
             )
         }
-        setContentView(root)
+        setContentView(android.widget.ScrollView(this).apply { addView(root) })   
+    }
+
+    private fun fileRow(name: String, size: String, bold: Boolean) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(4), 0, dp(4))
+        addView(
+            TextView(context).apply {
+                text = name
+                textSize = 14f
+                setTextColor(TEXT)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+                if (bold) typeface = Typeface.DEFAULT_BOLD
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        addView(
+            TextView(context).apply {
+                text = size
+                textSize = 13f
+                setTextColor(MUTED)
+                setPadding(dp(12), 0, 0, 0)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
     }
 
     // ------------------------------------------------------------------ small helpers

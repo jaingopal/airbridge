@@ -37,8 +37,16 @@ enum FinderBridge {
         post(queryNotification, object: nil)
     }
 
-    static func submit(path: String) {
-        post(sendNotification, object: path)
+    static func submit(paths: [String]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: paths),
+              let json = String(data: data, encoding: .utf8) else { return }
+        post(sendNotification, object: json)
+    }
+
+    static func decode(_ json: String) -> [String] {
+        guard let data = json.data(using: .utf8),
+              let list = try? JSONSerialization.jsonObject(with: data) as? [String] else { return [] }
+        return list
     }
 
     private static func post(_ name: Notification.Name, object: String?) {
