@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.service.quicksettings.Tile
+import android.widget.Toast
 import android.service.quicksettings.TileService
 
 /**
@@ -51,9 +52,17 @@ class AirBridgeTileService : TileService() {
             openApp()
             return
         }
+
+        // Bluetooth must be on before AirBridge can start.
+        if (!Permissions.bluetoothEnabled(this)) {
+            Toast.makeText(applicationContext, "Turn on Bluetooth first", Toast.LENGTH_SHORT).show()
+            render()
+            return
+        }
+
         try {
             AirBridgeService.start(applicationContext)
-            show(Tile.STATE_ACTIVE, "Starting...")           // show it at once, the engine confirms in a moment
+            show(Tile.STATE_ACTIVE, "AirBridge", "Starting...")
         } catch (e: Exception) {
             AirBridgeLog.add("The tile could not start AirBridge: ${e.message}")
             openApp()
@@ -63,24 +72,33 @@ class AirBridgeTileService : TileService() {
     private fun render() {
         val status = AirBridgeEngine.status
         when (status.state) {
-            AirBridgeEngine.State.OFF -> show(Tile.STATE_INACTIVE, "Off")
-            AirBridgeEngine.State.STARTING -> show(Tile.STATE_ACTIVE, "Starting...")
-            AirBridgeEngine.State.ADVERTISING -> show(Tile.STATE_ACTIVE, "Waiting for a Mac")
-            AirBridgeEngine.State.CONNECTED -> show(Tile.STATE_ACTIVE, status.peerName ?: "Connecting...")
-            AirBridgeEngine.State.BLUETOOTH_OFF -> show(Tile.STATE_ACTIVE, "Bluetooth is off")
+            AirBridgeEngine.State.OFF -> show(
+                Tile.STATE_INACTIVE, "AirBridge",
+                if (!Permissions.bluetoothEnabled(this)) "Bluetooth is off" else "Off"
+            )
+            AirBridgeEngine.State.STARTING -> show(Tile.STATE_ACTIVE, "AirBridge", "Starting...")
+            AirBridgeEngine.State.ADVERTISING -> show(Tile.STATE_ACTIVE, "AirBridge", "Waiting for a Mac")
+            AirBridgeEngine.State.CONNECTED -> show(
+                Tile.STATE_ACTIVE,
+                status.peerName ?: "AirBridge",
+                if (status.peerName != null) "Connected" else "Connecting..."
+            )
+            AirBridgeEngine.State.BLUETOOTH_OFF -> show(Tile.STATE_INACTIVE, "AirBridge", "Bluetooth is off")
         }
     }
 
-    private fun show(state: Int, subtitle: String) {
+    private fun show(state: Int, label: String, subtitle: String) {
         val tile = qsTile ?: return
         tile.state = state
-        tile.label = "AirBridge"
-        tile.subtitle = subtitle                // the small text under the label (Android 10+)
+        tile.label = label
+        tile.subtitle = subtitle
         tile.updateTile()
     }
 
     private fun openApp() {
-        val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val intent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(MainActivity.EXTRA_AUTO_START, true)      // <-- tells the app to run "Turn on"
         if (Build.VERSION.SDK_INT >= 34) {
             startActivityAndCollapse(
                 PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)

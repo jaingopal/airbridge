@@ -20,6 +20,7 @@ class AirBridgeService : Service() {
     companion object {
         const val ACTION_START = "com.jaingopal.airbridge.action.START"
         const val ACTION_STOP = "com.jaingopal.airbridge.action.STOP"
+        const val ACTION_CANCEL_TRANSFER = "com.jaingopal.airbridge.action.CANCEL_TRANSFER"
 
         @Volatile private var instance: AirBridgeService? = null
 
@@ -48,9 +49,9 @@ class AirBridgeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            shutdown()
-            return START_NOT_STICKY
+        if (intent?.action == ACTION_CANCEL_TRANSFER) {
+            engine?.cancelTransfer()
+            return START_STICKY
         }
 
         // A null intent means the system restarted us after killing the process.
@@ -66,7 +67,7 @@ class AirBridgeService : Service() {
         try {
             startForeground(
                 Notifications.ID_FOREGROUND,
-                Notifications.foreground(this, "Starting..."),
+                Notifications.foreground(this, ""),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             )
         } catch (e: Exception) {
@@ -78,6 +79,13 @@ class AirBridgeService : Service() {
         if (!Permissions.allGranted(this)) {
             AirBridgeLog.add("AirBridge needs permissions. Open the app and turn it on there.")
             Notifications.showResult(this, "AirBridge needs permission", "Open AirBridge and allow the permissions it asks for.")
+            shutdown()
+            return START_NOT_STICKY
+        }
+
+        if (!Permissions.bluetoothEnabled(this)) {
+            AirBridgeLog.add("Bluetooth is off. Turn it on first.")
+            Notifications.showResult(this, "Turn on Bluetooth", "AirBridge needs Bluetooth to be on.")
             shutdown()
             return START_NOT_STICKY
         }

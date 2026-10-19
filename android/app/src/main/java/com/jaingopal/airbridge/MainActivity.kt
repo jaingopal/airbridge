@@ -7,6 +7,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import android.app.NotificationManager
+import android.content.Intent
+import android.provider.Settings
 
 /**
  * The app screen. It is now only a window onto the service:
@@ -20,6 +23,10 @@ import androidx.appcompat.app.AppCompatActivity
  * they are in the notification and in the CodeActivity pop-up.
  */
 class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
+
+    companion object {
+        const val EXTRA_AUTO_START = "auto_start"
+    }
 
     private lateinit var tvStatus: TextView
     private lateinit var tvProgress: TextView
@@ -35,7 +42,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         if (Permissions.allGranted(this)) {
-            AirBridgeService.start(this)
+            startIfReady()
         } else {
             Toast.makeText(
                 this,
@@ -45,6 +52,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
             ).show()
         }
     }
+
 
     // The system file picker. Works for any file, no storage permission needed.
     private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -83,6 +91,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         findViewById<Button>(R.id.btnOn).setOnClickListener { turnOn() }
         findViewById<Button>(R.id.btnOff).setOnClickListener { AirBridgeService.stop(this) }
         findViewById<Button>(R.id.btnSend).setOnClickListener { pickFile.launch(arrayOf("*/*")) }
+        if (savedInstanceState == null) handleAutoStart(intent)
     }
 
     override fun onStart() {
@@ -110,12 +119,35 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
 
     private fun turnOn() {
         val missing = Permissions.missing(this)
-        if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing.toTypedArray())
-        } else {
-            AirBridgeService.start(this)
-        }
+        if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray()) else startIfReady()
     }
+
+    private fun startIfReady() {
+        if (!Permissions.bluetoothEnabled(this)) {
+            Toast.makeText(this, "Turn on Bluetooth first", Toast.LENGTH_LONG).show()
+            return
+        }
+        AirBridgeService.start(this)
+        offerToHideIdleNotification()
+    }
+
+    /** Opens the "AirBridge idle" channel settings once, so the user can switch it off. */
+    private fun offerToHideIdleNotification() {
+        if (Prefs.askedHideIdle(this)) return
+        Notifications.createChannels(this)          // make sure the channel exists
+        val manager = getSystemService(NotificationManager::class.java)
+        val blocked = manager.getNotificationChannel(Notifications.CH_IDLE)?.importance ==
+            NotificationManager.IMPORTANCE_NONE
+        if (blocked) return
+        Prefs.setAskedHideIdle(this)
+        Toast.makeText(this, "Switch off \"AirBridge idle\" to hide the idle notification", Toast.LENGTH_LONG).show()
+        startActivity(
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, Notifications.CH_IDLE)
+        )
+    }
+
 
     private fun render(status: AirBridgeEngine.Status) {
         tvStatus.text = when (status.state) {
@@ -126,4 +158,18 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
             AirBridgeEngine.State.BLUETOOTH_OFF -> "On, but Bluetooth is off. Turn it on."
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoStart(intent)
+    }
+
+    /** The tile opened the app: do the same as the "Turn on" button. */
+    private fun handleAutoStart(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) != true) return
+        intent.removeExtra(EXTRA_AUTO_START)      // so it only runs once
+        turnOn()
+    }
+    
 }

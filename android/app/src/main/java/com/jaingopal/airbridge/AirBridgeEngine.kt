@@ -85,6 +85,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
     private var outgoing: Outgoing? = null                   // phone is sender
     private var progressPercent = -1
     private var lastNotificationUpdate = 0L
+    private var shortcutName: String? = null   // new field, next to the others
 
     // ------------------------------------------------------------------ the parts
 
@@ -126,9 +127,10 @@ class AirBridgeEngine private constructor(private val app: Context) {
 
         val adapter = (app.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
         if (adapter == null || !adapter.isEnabled) {
-            log("Bluetooth is off. AirBridge will start advertising when it is turned on.")
-            bluetoothOffHandled = true
-            publish(State.BLUETOOTH_OFF)
+            log("Bluetooth is off. AirBridge cannot start.")
+            wanted = false
+            current = null
+            unregisterReceivers()
             return
         }
         publish(State.STARTING)
@@ -159,6 +161,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         pendingOffer?.let { closeOfferUi(it.sessionId) }
         closeOutgoing()
         progressPercent = -1
+        Notifications.cancelTransfer(app)
         if (sessionId != null) gattServer.finishLink(sessionId)
 
         // Say goodbye over TCP first; the hotspot is stopped only after that.
@@ -168,6 +171,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         bleAdvertiser.stop()
         gattServer.stop()
 
+        ShareTargets.remove(app); shortcutName = null
         peerName = null
         current = null
         val off = Status(State.OFF, null)
@@ -198,21 +202,41 @@ class AirBridgeEngine private constructor(private val app: Context) {
         listeners.forEach { it.onStatusChanged(newStatus) }
         AirBridgeTileService.refresh()
         updateNotification()
+        val wantedName = if (state == State.CONNECTED) peerName else null
+        if (wantedName != shortcutName) {
+            shortcutName = wantedName
+            if (wantedName != null) ShareTargets.publish(app, wantedName) else ShareTargets.remove(app)
+        }
     }
 
     private fun updateNotification() {
         if (!wanted) return
-        val text = when {
-            activeSessionId != null ->
-                if (progressPercent >= 0) "Transferring... $progressPercent%" else "Transferring..."
-            status.state == State.BLUETOOTH_OFF -> "Waiting for Bluetooth"
-            status.state == State.CONNECTED -> "Connected to ${peerName ?: "a Mac"}"
-            status.state == State.ADVERTISING -> "Waiting for a Mac"
-            else -> "Starting..."
+        val manager = app.getSystemService(NotificationManager::class.java)
+        if (activeSessionId != null) {
+            val text = if (progressPercent >= 0) "Transferring... $progressPercent%" else "Transferring..."
+            manager.notify(Notifications.ID_TRANSFER, Notifications.transfer(app, text, progressPercent))
+        } else {
+            Notifications.cancelTransfer(app)    // transfer ended: remove the progress notification
         }
-        val progress = if (activeSessionId != null) progressPercent else -1
-        app.getSystemService(NotificationManager::class.java)
-            .notify(Notifications.ID_FOREGROUND, Notifications.foreground(app, text, progress))
+    }
+
+    /** The user pressed "Cancel transfer" in the notification. */
+    fun cancelTransfer() {
+        main.post {
+            val sessionId = activeSessionId ?: return@post
+            log("You cancelled the transfer")
+            gattServer.sendCancelled(sessionId)         // tell the Mac over Bluetooth
+            activeSessionId = null
+            closeOutgoing()
+            progressPercent = -1
+            listeners.forEach { it.onProgress("") }
+            // abort() sends ABORT over TCP and does NOT call onFinished, so stop the hotspot here.
+            // stop() is called unconditionally so a hotspot that is still starting is also cancelled.
+            fileTransfer.abort("The phone cancelled the transfer") { main.post { hotspot.stop() } }
+            gattServer.finishLink(sessionId)
+            Notifications.showResult(app, "Transfer cancelled", "You cancelled the transfer.")
+            updateNotification()                        // back to the quiet idle notification
+        }
     }
 
     // ------------------------------------------------------------------ Bluetooth and Wi-Fi switches
@@ -222,7 +246,6 @@ class AirBridgeEngine private constructor(private val app: Context) {
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
                 BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> main.post { onBluetoothOff() }
-                BluetoothAdapter.STATE_ON -> main.post { onBluetoothOn() }
             }
         }
     }
@@ -257,26 +280,15 @@ class AirBridgeEngine private constructor(private val app: Context) {
     }
 
     private fun onBluetoothOff() {
-        if (!wanted || bluetoothOffHandled) return          // TURNING_OFF and OFF both arrive
+        if (!wanted || bluetoothOffHandled) return      // TURNING_OFF and OFF both arrive
         bluetoothOffHandled = true
+        log("Bluetooth was turned off. Stopping AirBridge.")
         try { bleAdvertiser.stop() } catch (_: Exception) {}
-        gattServer.handleBluetoothOff()
-        pendingOffer?.let { closeOfferUi(it.sessionId) }
-        outgoing?.let { if (activeSessionId != it.sessionId) { notifyOfferEnded(it.sessionId); closeOutgoing() } }
-        peerName = null
-        if (activeSessionId != null) log("Bluetooth is off, but the transfer continues over Wi-Fi")
-        log("Bluetooth is off. AirBridge will resume when it is turned on.")
-        publish(State.BLUETOOTH_OFF)
+        gattServer.handleBluetoothOff()                 // the server object is already dead
+        Notifications.showResult(app, "AirBridge turned off", "Bluetooth was turned off.")
+        AirBridgeService.stop(app)                      // engine.stop() + removes the notification + Prefs=false
     }
 
-    private fun onBluetoothOn() {
-        bluetoothOffHandled = false
-        if (!wanted) return
-        log("Bluetooth is on again. Resuming.")
-        publish(State.STARTING)
-        // The adapter needs a moment before its advertiser is usable.
-        main.postDelayed({ if (wanted && !bluetoothOffHandled) beginBle() }, 700)
-    }
 
     // ------------------------------------------------------------------ receiving an offer
 
@@ -431,6 +443,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
     private fun cancelLinkFromMac(sessionId: String) {
         if (activeSessionId != sessionId) return
         log("The Mac cancelled the transfer")
+        val who = peerName ?: "The Mac"
         activeSessionId = null
         closeOutgoing()
         progressPercent = -1
@@ -439,7 +452,8 @@ class AirBridgeEngine private constructor(private val app: Context) {
         fileTransfer.abort("The Mac cancelled") {
             main.post { if (hotspot.isActive) hotspot.stop() }
         }
-        updateNotification()
+        Notifications.showResult(app, "Transfer cancelled", "$who cancelled the transfer.")   // <-- new
+        updateNotification()      // removes the progress notification
     }
 
     private fun onTransferProgress(done: Long, total: Long, bytesPerSecond: Double) {
@@ -449,10 +463,11 @@ class AirBridgeEngine private constructor(private val app: Context) {
             percent, done / 1e6, total / 1e6, bytesPerSecond / 1e6, bytesPerSecond * 8 / 1e6
         )
         main.post {
+            if (activeSessionId == null) return@post
             progressPercent = percent
             listeners.forEach { it.onProgress(text) }
             val now = SystemClock.elapsedRealtime()
-            if (now - lastNotificationUpdate > 1000) {      // do not redraw the notification every 250 ms
+            if (now - lastNotificationUpdate > 1000) {
                 lastNotificationUpdate = now
                 updateNotification()
             }

@@ -16,20 +16,30 @@ object Notifications {
     private const val CH_STATUS = "airbridge_status"      // the always-on notification: quiet
     private const val CH_OFFER = "airbridge_offer"        // incoming files: pops up on screen
     private const val CH_RESULT = "airbridge_result"      // "file received", "transfer failed"
+    const val CH_IDLE = "airbridge_idle"
+
 
     const val ID_FOREGROUND = 1001
     private const val ID_OFFER = 1002
     private const val ID_RESULT = 1003
+    const val ID_TRANSFER = 1004
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
 
         manager.createNotificationChannel(
-            NotificationChannel(CH_STATUS, "AirBridge status", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Shown while AirBridge is on"
+            NotificationChannel(CH_IDLE, "AirBridge idle", NotificationManager.IMPORTANCE_MIN).apply {
+                description = "Shown quietly while AirBridge is on and waiting"
                 setShowBadge(false)
             }
         )
+        manager.createNotificationChannel(
+            NotificationChannel(CH_STATUS, "File transfer", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Progress of a running transfer"
+                setShowBadge(false)
+            }
+        )
+
         manager.createNotificationChannel(
             NotificationChannel(CH_OFFER, "Incoming files", NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "Asks you before a file is received"
@@ -51,14 +61,9 @@ object Notifications {
 
     // ------------------------------------------------------------------ the always-on notification
 
-    /** @param progress 0..100 while a transfer is running, otherwise -1. */
-    fun foreground(context: Context, text: String, progress: Int = -1): Notification {
-        val turnOff = PendingIntent.getService(
-            context, 1,
-            Intent(context, AirBridgeService::class.java).setAction(AirBridgeService.ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val builder = NotificationCompat.Builder(context, CH_STATUS)
+    /** The quiet notification Android requires while the service runs. */
+    fun foreground(context: Context, text: String = ""): Notification =
+        NotificationCompat.Builder(context, CH_IDLE)
             .setSmallIcon(R.drawable.ic_airbridge)
             .setContentTitle("AirBridge is on")
             .setContentText(text)
@@ -66,9 +71,34 @@ object Notifications {
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp(context))
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .addAction(0, "Turn off", turnOff)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .build()
+
+
+    /** Progress notification. It exists only while a transfer is running. */
+    fun transfer(context: Context, text: String, progress: Int): Notification {
+        val cancel = PendingIntent.getService(
+            context, 1,
+            Intent(context, AirBridgeService::class.java).setAction(AirBridgeService.ACTION_CANCEL_TRANSFER),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = NotificationCompat.Builder(context, CH_STATUS)
+            .setSmallIcon(R.drawable.ic_airbridge)
+            .setContentTitle("AirBridge transfer")
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openApp(context))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(0, "Cancel transfer", cancel)
         if (progress in 0..100) builder.setProgress(100, progress, false)
+        else builder.setProgress(0, 0, true)
         return builder.build()
+    }
+
+    /** Removes the progress notification. */
+    fun cancelTransfer(context: Context) {
+        context.getSystemService(NotificationManager::class.java).cancel(ID_TRANSFER)
     }
 
     // ------------------------------------------------------------------ incoming file

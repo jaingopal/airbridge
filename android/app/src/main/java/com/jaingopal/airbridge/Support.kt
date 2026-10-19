@@ -14,6 +14,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import android.content.Intent
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 
 /**
  * The on-screen log. It lives OUTSIDE the activity, so lines written while the app is closed
@@ -62,6 +66,10 @@ object Permissions {
     }
 
     fun allGranted(context: Context): Boolean = missing(context).isEmpty()
+
+    fun bluetoothEnabled(context: Context): Boolean =
+    (context.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)
+        ?.adapter?.isEnabled == true
 }
 
 /** Remembers whether AirBridge was switched on, so the system can restart the service after killing it. */
@@ -75,6 +83,15 @@ object Prefs {
     fun setEnabled(context: Context, value: Boolean) {
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putBoolean(KEY_ENABLED, value).apply()
     }
+    private const val KEY_ASKED_HIDE = "asked_hide_idle"
+
+    fun askedHideIdle(context: Context): Boolean =
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_ASKED_HIDE, false)
+
+    fun setAskedHideIdle(context: Context) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putBoolean(KEY_ASKED_HIDE, true).apply()
+    }
+    
 }
 
 /**
@@ -115,5 +132,28 @@ object FileSource {
             return null
         }
         return Opened(fd, name, size)
+    }
+}
+
+/** The connected Mac as a Direct Share target. */
+object ShareTargets {
+    private const val ID = "airbridge_mac"
+    private const val CATEGORY = "com.jaingopal.airbridge.category.SHARE_MAC"
+
+    fun publish(context: Context, macName: String) {
+        try {
+            val shortcut = ShortcutInfoCompat.Builder(context, ID)
+                .setShortLabel(macName)
+                .setLongLived(true)
+                .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_launcher))
+                .setCategories(setOf(CATEGORY))
+                .setIntent(Intent(context, MainActivity::class.java).setAction(Intent.ACTION_VIEW))
+                .build()
+            ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+        } catch (_: Exception) {}
+    }
+
+    fun remove(context: Context) {
+        try { ShortcutManagerCompat.removeDynamicShortcuts(context, listOf(ID)) } catch (_: Exception) {}
     }
 }

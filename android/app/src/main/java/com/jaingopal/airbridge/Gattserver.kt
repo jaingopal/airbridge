@@ -684,6 +684,11 @@ fun handleBluetoothOff() {
         val conn = synchronized(conns) { conns.values.firstOrNull { it.linkSessionId == sessionId } } ?: return
         sendError(conn, sessionId, "HOTSPOT_FAILED", message)
     }
+    /** Tell the Mac that the phone cancelled the running transfer. */
+    fun sendCancelled(sessionId: String) {
+        val conn = synchronized(conns) { conns.values.firstOrNull { it.linkSessionId == sessionId } } ?: return
+        sendError(conn, sessionId, "CANCELLED", "The phone cancelled the transfer")
+    }
 
     /** Call when the transfer has ended (success or failure) so the session keys are forgotten. */
     fun finishLink(sessionId: String) {
