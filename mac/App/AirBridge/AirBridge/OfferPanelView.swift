@@ -1,3 +1,11 @@
+//
+//  OfferPanelView.swift
+//  AirBridge
+//
+//  Created by Gopal Jain on 19/10/26.
+//
+
+
 import SwiftUI
 import AppKit
 import Combine
@@ -71,20 +79,16 @@ final class OfferPanelController {
             .combineLatest(client.$senderCode)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] offer, code in
-                if offer != nil || code != nil {
-                    self?.show(activate: offer != nil)     // an incoming file needs attention, so come to the front
-                } else {
-                    self?.hide()
-                }
+                if offer != nil || code != nil { self?.show() } else { self?.hide() }
             }
             .store(in: &cancellables)
     }
 
-    private func show(activate: Bool) {
+    private func show() {
         if panel == nil {
             let p = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 380, height: 220),
-                styleMask: [.titled, .utilityWindow],        // no close button: it closes when the offer ends
+                styleMask: [.titled, .utilityWindow, .nonactivatingPanel],   // clicking it does not activate the app
                 backing: .buffered,
                 defer: false
             )
@@ -92,6 +96,7 @@ final class OfferPanelController {
             p.isFloatingPanel = true
             p.level = .floating
             p.hidesOnDeactivate = false
+            p.becomesKeyOnlyIfNeeded = true
             p.isReleasedWhenClosed = false
 
             let host = NSHostingController(rootView: OfferPanelView(client: client))
@@ -100,7 +105,7 @@ final class OfferPanelController {
             p.center()
             panel = p
         }
-        if activate { NSApp.activate(ignoringOtherApps: true) }
+//        if activate { NSApp.activate(ignoringOtherApps: true) }
         panel?.orderFrontRegardless()
     }
 

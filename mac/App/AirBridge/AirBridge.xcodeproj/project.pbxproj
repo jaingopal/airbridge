@@ -7,36 +7,27 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		14718F3430852DE900AAE675 /* FinderSync.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 14718F2D30852DE900AAE675 /* FinderSync.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		14718F453085307D00AAE675 /* AirBridgeFinder.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 14718F3E3085307D00AAE675 /* AirBridgeFinder.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		14C61F7630854FDB00A99B9B /* AirBridgeFinder.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 14C61F6F30854FDB00A99B9B /* AirBridgeFinder.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
-		14718F3230852DE900AAE675 /* PBXContainerItemProxy */ = {
+		14C61F7430854FDB00A99B9B /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
-			containerPortal = 14718F0B30852B9C00AAE675 /* Project object */;
+			containerPortal = 14C61F2630854F4600A99B9B /* Project object */;
 			proxyType = 1;
-			remoteGlobalIDString = 14718F2C30852DE800AAE675;
-			remoteInfo = FinderSync;
-		};
-		14718F433085307D00AAE675 /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = 14718F0B30852B9C00AAE675 /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = 14718F3D3085307D00AAE675;
+			remoteGlobalIDString = 14C61F6E30854FDB00A99B9B;
 			remoteInfo = AirBridgeFinder;
 		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
-		14718F3930852DE900AAE675 /* Embed Foundation Extensions */ = {
+		14C61F7B30854FDB00A99B9B /* Embed Foundation Extensions */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
 			dstPath = "";
 			dstSubfolderSpec = 13;
 			files = (
-				14718F453085307D00AAE675 /* AirBridgeFinder.appex in Embed Foundation Extensions */,
-				14718F3430852DE900AAE675 /* FinderSync.appex in Embed Foundation Extensions */,
+				14C61F7630854FDB00A99B9B /* AirBridgeFinder.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -44,41 +35,40 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		14718F1330852B9C00AAE675 /* AirBridge.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AirBridge.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		14718F2D30852DE900AAE675 /* FinderSync.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = FinderSync.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		14718F3E3085307D00AAE675 /* AirBridgeFinder.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AirBridgeFinder.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		14C61F2E30854F4600A99B9B /* AirBridge.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AirBridge.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		14C61F6F30854FDB00A99B9B /* AirBridgeFinder.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AirBridgeFinder.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
-		14718F463085307D00AAE675 /* Exceptions for "AirBridgeFinder" folder in "AirBridgeFinder" target */ = {
+		14C61F7730854FDB00A99B9B /* Exceptions for "AirBridgeFinder" folder in "AirBridgeFinder" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Info.plist,
 			);
-			target = 14718F3D3085307D00AAE675 /* AirBridgeFinder */;
+			target = 14C61F6E30854FDB00A99B9B /* AirBridgeFinder */;
 		};
-		14718F4B3085313600AAE675 /* Exceptions for "AirBridge" folder in "AirBridgeFinder" target */ = {
+		14C61FA4308552B900A99B9B /* Exceptions for "AirBridge" folder in "AirBridgeFinder" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				FinderBridge.swift,
 			);
-			target = 14718F3D3085307D00AAE675 /* AirBridgeFinder */;
+			target = 14C61F6E30854FDB00A99B9B /* AirBridgeFinder */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
-		14718F1530852B9C00AAE675 /* AirBridge */ = {
+		14C61F3030854F4600A99B9B /* AirBridge */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
-				14718F4B3085313600AAE675 /* Exceptions for "AirBridge" folder in "AirBridgeFinder" target */,
+				14C61FA4308552B900A99B9B /* Exceptions for "AirBridge" folder in "AirBridgeFinder" target */,
 			);
 			path = AirBridge;
 			sourceTree = "<group>";
 		};
-		14718F3F3085307D00AAE675 /* AirBridgeFinder */ = {
+		14C61F7030854FDB00A99B9B /* AirBridgeFinder */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
-				14718F463085307D00AAE675 /* Exceptions for "AirBridgeFinder" folder in "AirBridgeFinder" target */,
+				14C61F7730854FDB00A99B9B /* Exceptions for "AirBridgeFinder" folder in "AirBridgeFinder" target */,
 			);
 			path = AirBridgeFinder;
 			sourceTree = "<group>";
@@ -86,21 +76,14 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		14718F1030852B9C00AAE675 /* Frameworks */ = {
+		14C61F2B30854F4600A99B9B /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		14718F2A30852DE800AAE675 /* Frameworks */ = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		14718F3B3085307D00AAE675 /* Frameworks */ = {
+		14C61F6C30854FDB00A99B9B /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -110,21 +93,20 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		14718F0A30852B9C00AAE675 = {
+		14C61F2530854F4600A99B9B = {
 			isa = PBXGroup;
 			children = (
-				14718F1530852B9C00AAE675 /* AirBridge */,
-				14718F3F3085307D00AAE675 /* AirBridgeFinder */,
-				14718F1430852B9C00AAE675 /* Products */,
+				14C61F3030854F4600A99B9B /* AirBridge */,
+				14C61F7030854FDB00A99B9B /* AirBridgeFinder */,
+				14C61F2F30854F4600A99B9B /* Products */,
 			);
 			sourceTree = "<group>";
 		};
-		14718F1430852B9C00AAE675 /* Products */ = {
+		14C61F2F30854F4600A99B9B /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				14718F1330852B9C00AAE675 /* AirBridge.app */,
-				14718F2D30852DE900AAE675 /* FinderSync.appex */,
-				14718F3E3085307D00AAE675 /* AirBridgeFinder.appex */,
+				14C61F2E30854F4600A99B9B /* AirBridge.app */,
+				14C61F6F30854FDB00A99B9B /* AirBridgeFinder.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -132,130 +114,99 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		14718F1230852B9C00AAE675 /* AirBridge */ = {
+		14C61F2D30854F4600A99B9B /* AirBridge */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 14718F1E30852B9F00AAE675 /* Build configuration list for PBXNativeTarget "AirBridge" */;
+			buildConfigurationList = 14C61F3930854F4800A99B9B /* Build configuration list for PBXNativeTarget "AirBridge" */;
 			buildPhases = (
-				14718F0F30852B9C00AAE675 /* Sources */,
-				14718F1030852B9C00AAE675 /* Frameworks */,
-				14718F1130852B9C00AAE675 /* Resources */,
-				14718F3930852DE900AAE675 /* Embed Foundation Extensions */,
+				14C61F2A30854F4600A99B9B /* Sources */,
+				14C61F2B30854F4600A99B9B /* Frameworks */,
+				14C61F2C30854F4600A99B9B /* Resources */,
+				14C61F7B30854FDB00A99B9B /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-				14718F3330852DE900AAE675 /* PBXTargetDependency */,
-				14718F443085307D00AAE675 /* PBXTargetDependency */,
+				14C61F7530854FDB00A99B9B /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
-				14718F1530852B9C00AAE675 /* AirBridge */,
+				14C61F3030854F4600A99B9B /* AirBridge */,
 			);
 			name = AirBridge;
 			packageProductDependencies = (
 			);
 			productName = AirBridge;
-			productReference = 14718F1330852B9C00AAE675 /* AirBridge.app */;
+			productReference = 14C61F2E30854F4600A99B9B /* AirBridge.app */;
 			productType = "com.apple.product-type.application";
 		};
-		14718F2C30852DE800AAE675 /* FinderSync */ = {
+		14C61F6E30854FDB00A99B9B /* AirBridgeFinder */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 14718F3630852DE900AAE675 /* Build configuration list for PBXNativeTarget "FinderSync" */;
+			buildConfigurationList = 14C61F7830854FDB00A99B9B /* Build configuration list for PBXNativeTarget "AirBridgeFinder" */;
 			buildPhases = (
-				14718F2930852DE800AAE675 /* Sources */,
-				14718F2A30852DE800AAE675 /* Frameworks */,
-				14718F2B30852DE800AAE675 /* Resources */,
-			);
-			buildRules = (
-			);
-			dependencies = (
-			);
-			name = FinderSync;
-			packageProductDependencies = (
-			);
-			productName = FinderSync;
-			productReference = 14718F2D30852DE900AAE675 /* FinderSync.appex */;
-			productType = "com.apple.product-type.app-extension";
-		};
-		14718F3D3085307D00AAE675 /* AirBridgeFinder */ = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = 14718F473085307D00AAE675 /* Build configuration list for PBXNativeTarget "AirBridgeFinder" */;
-			buildPhases = (
-				14718F3A3085307D00AAE675 /* Sources */,
-				14718F3B3085307D00AAE675 /* Frameworks */,
-				14718F3C3085307D00AAE675 /* Resources */,
+				14C61F6B30854FDB00A99B9B /* Sources */,
+				14C61F6C30854FDB00A99B9B /* Frameworks */,
+				14C61F6D30854FDB00A99B9B /* Resources */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 			);
 			fileSystemSynchronizedGroups = (
-				14718F3F3085307D00AAE675 /* AirBridgeFinder */,
+				14C61F7030854FDB00A99B9B /* AirBridgeFinder */,
 			);
 			name = AirBridgeFinder;
 			packageProductDependencies = (
 			);
 			productName = AirBridgeFinder;
-			productReference = 14718F3E3085307D00AAE675 /* AirBridgeFinder.appex */;
+			productReference = 14C61F6F30854FDB00A99B9B /* AirBridgeFinder.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
-		14718F0B30852B9C00AAE675 /* Project object */ = {
+		14C61F2630854F4600A99B9B /* Project object */ = {
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 2620;
 				LastUpgradeCheck = 2620;
 				TargetAttributes = {
-					14718F1230852B9C00AAE675 = {
+					14C61F2D30854F4600A99B9B = {
 						CreatedOnToolsVersion = 26.2;
 					};
-					14718F2C30852DE800AAE675 = {
-						CreatedOnToolsVersion = 26.2;
-					};
-					14718F3D3085307D00AAE675 = {
+					14C61F6E30854FDB00A99B9B = {
 						CreatedOnToolsVersion = 26.2;
 					};
 				};
 			};
-			buildConfigurationList = 14718F0E30852B9C00AAE675 /* Build configuration list for PBXProject "AirBridge" */;
+			buildConfigurationList = 14C61F2930854F4600A99B9B /* Build configuration list for PBXProject "AirBridge" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
 				Base,
 			);
-			mainGroup = 14718F0A30852B9C00AAE675;
+			mainGroup = 14C61F2530854F4600A99B9B;
 			minimizedProjectReferenceProxies = 1;
 			preferredProjectObjectVersion = 77;
-			productRefGroup = 14718F1430852B9C00AAE675 /* Products */;
+			productRefGroup = 14C61F2F30854F4600A99B9B /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				14718F1230852B9C00AAE675 /* AirBridge */,
-				14718F2C30852DE800AAE675 /* FinderSync */,
-				14718F3D3085307D00AAE675 /* AirBridgeFinder */,
+				14C61F2D30854F4600A99B9B /* AirBridge */,
+				14C61F6E30854FDB00A99B9B /* AirBridgeFinder */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		14718F1130852B9C00AAE675 /* Resources */ = {
+		14C61F2C30854F4600A99B9B /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		14718F2B30852DE800AAE675 /* Resources */ = {
-			isa = PBXResourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		14718F3C3085307D00AAE675 /* Resources */ = {
+		14C61F6D30854FDB00A99B9B /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -265,21 +216,14 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		14718F0F30852B9C00AAE675 /* Sources */ = {
+		14C61F2A30854F4600A99B9B /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		14718F2930852DE800AAE675 /* Sources */ = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		14718F3A3085307D00AAE675 /* Sources */ = {
+		14C61F6B30854FDB00A99B9B /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -289,20 +233,15 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		14718F3330852DE900AAE675 /* PBXTargetDependency */ = {
+		14C61F7530854FDB00A99B9B /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			target = 14718F2C30852DE800AAE675 /* FinderSync */;
-			targetProxy = 14718F3230852DE900AAE675 /* PBXContainerItemProxy */;
-		};
-		14718F443085307D00AAE675 /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			target = 14718F3D3085307D00AAE675 /* AirBridgeFinder */;
-			targetProxy = 14718F433085307D00AAE675 /* PBXContainerItemProxy */;
+			target = 14C61F6E30854FDB00A99B9B /* AirBridgeFinder */;
+			targetProxy = 14C61F7430854FDB00A99B9B /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
-		14718F1C30852B9F00AAE675 /* Debug */ = {
+		14C61F3730854F4800A99B9B /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -366,7 +305,7 @@
 			};
 			name = Debug;
 		};
-		14718F1D30852B9F00AAE675 /* Release */ = {
+		14C61F3830854F4800A99B9B /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -422,13 +361,11 @@
 			};
 			name = Release;
 		};
-		14718F1F30852B9F00AAE675 /* Debug */ = {
+		14C61F3A30854F4800A99B9B /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
-				AUTOMATION_APPLE_EVENTS = NO;
-				CODE_SIGN_ENTITLEMENTS = AirBridge/AirBridge.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
@@ -436,31 +373,20 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
-				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
-				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
-				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
-				ENABLE_RESOURCE_ACCESS_CONTACTS = NO;
-				ENABLE_RESOURCE_ACCESS_LOCATION = YES;
-				ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Used to let your phone find this Mac";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Air Bridge needs location access to find and connect to the temporary Android hotspot";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = jaingopal.AirBridge;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
-				RUNTIME_EXCEPTION_ALLOW_DYLD_ENVIRONMENT_VARIABLES = NO;
-				RUNTIME_EXCEPTION_ALLOW_JIT = NO;
-				RUNTIME_EXCEPTION_ALLOW_UNSIGNED_EXECUTABLE_MEMORY = NO;
-				RUNTIME_EXCEPTION_DEBUGGING_TOOL = NO;
-				RUNTIME_EXCEPTION_DISABLE_EXECUTABLE_PAGE_PROTECTION = NO;
-				RUNTIME_EXCEPTION_DISABLE_LIBRARY_VALIDATION = NO;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
@@ -470,13 +396,11 @@
 			};
 			name = Debug;
 		};
-		14718F2030852B9F00AAE675 /* Release */ = {
+		14C61F3B30854F4800A99B9B /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
-				AUTOMATION_APPLE_EVENTS = NO;
-				CODE_SIGN_ENTITLEMENTS = AirBridge/AirBridge.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
@@ -484,31 +408,20 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
-				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
-				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
-				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
-				ENABLE_RESOURCE_ACCESS_CONTACTS = NO;
-				ENABLE_RESOURCE_ACCESS_LOCATION = YES;
-				ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Used to let your phone find this Mac";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Air Bridge needs location access to find and connect to the temporary Android hotspot";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = jaingopal.AirBridge;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
-				RUNTIME_EXCEPTION_ALLOW_DYLD_ENVIRONMENT_VARIABLES = NO;
-				RUNTIME_EXCEPTION_ALLOW_JIT = NO;
-				RUNTIME_EXCEPTION_ALLOW_UNSIGNED_EXECUTABLE_MEMORY = NO;
-				RUNTIME_EXCEPTION_DEBUGGING_TOOL = NO;
-				RUNTIME_EXCEPTION_DISABLE_EXECUTABLE_PAGE_PROTECTION = NO;
-				RUNTIME_EXCEPTION_DISABLE_LIBRARY_VALIDATION = NO;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
@@ -518,69 +431,7 @@
 			};
 			name = Release;
 		};
-		14718F3730852DE900AAE675 /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				CODE_SIGN_STYLE = Automatic;
-				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 52R43PFW9B;
-				ENABLE_APP_SANDBOX = YES;
-				ENABLE_HARDENED_RUNTIME = YES;
-				ENABLE_USER_SELECTED_FILES = readonly;
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = FinderSync/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = FinderSync;
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/../Frameworks",
-					"@executable_path/../../../../Frameworks",
-				);
-				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = jaingopal.AirBridge.FinderSync;
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				SKIP_INSTALL = YES;
-				STRING_CATALOG_GENERATE_SYMBOLS = YES;
-				SWIFT_APPROACHABLE_CONCURRENCY = YES;
-				SWIFT_EMIT_LOC_STRINGS = YES;
-				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
-			};
-			name = Debug;
-		};
-		14718F3830852DE900AAE675 /* Release */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				CODE_SIGN_STYLE = Automatic;
-				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 52R43PFW9B;
-				ENABLE_APP_SANDBOX = YES;
-				ENABLE_HARDENED_RUNTIME = YES;
-				ENABLE_USER_SELECTED_FILES = readonly;
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = FinderSync/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = FinderSync;
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/../Frameworks",
-					"@executable_path/../../../../Frameworks",
-				);
-				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = jaingopal.AirBridge.FinderSync;
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				SKIP_INSTALL = YES;
-				STRING_CATALOG_GENERATE_SYMBOLS = YES;
-				SWIFT_APPROACHABLE_CONCURRENCY = YES;
-				SWIFT_EMIT_LOC_STRINGS = YES;
-				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
-			};
-			name = Release;
-		};
-		14718F483085307D00AAE675 /* Debug */ = {
+		14C61F7930854FDB00A99B9B /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
@@ -611,7 +462,7 @@
 			};
 			name = Debug;
 		};
-		14718F493085307D00AAE675 /* Release */ = {
+		14C61F7A30854FDB00A99B9B /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
@@ -645,43 +496,34 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		14718F0E30852B9C00AAE675 /* Build configuration list for PBXProject "AirBridge" */ = {
+		14C61F2930854F4600A99B9B /* Build configuration list for PBXProject "AirBridge" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				14718F1C30852B9F00AAE675 /* Debug */,
-				14718F1D30852B9F00AAE675 /* Release */,
+				14C61F3730854F4800A99B9B /* Debug */,
+				14C61F3830854F4800A99B9B /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		14718F1E30852B9F00AAE675 /* Build configuration list for PBXNativeTarget "AirBridge" */ = {
+		14C61F3930854F4800A99B9B /* Build configuration list for PBXNativeTarget "AirBridge" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				14718F1F30852B9F00AAE675 /* Debug */,
-				14718F2030852B9F00AAE675 /* Release */,
+				14C61F3A30854F4800A99B9B /* Debug */,
+				14C61F3B30854F4800A99B9B /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		14718F3630852DE900AAE675 /* Build configuration list for PBXNativeTarget "FinderSync" */ = {
+		14C61F7830854FDB00A99B9B /* Build configuration list for PBXNativeTarget "AirBridgeFinder" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				14718F3730852DE900AAE675 /* Debug */,
-				14718F3830852DE900AAE675 /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		14718F473085307D00AAE675 /* Build configuration list for PBXNativeTarget "AirBridgeFinder" */ = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				14718F483085307D00AAE675 /* Debug */,
-				14718F493085307D00AAE675 /* Release */,
+				14C61F7930854FDB00A99B9B /* Debug */,
+				14C61F7A30854FDB00A99B9B /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
 	};
-	rootObject = 14718F0B30852B9C00AAE675 /* Project object */;
+	rootObject = 14C61F2630854F4600A99B9B /* Project object */;
 }

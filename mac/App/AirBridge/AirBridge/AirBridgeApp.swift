@@ -3,26 +3,17 @@ import Combine
 import ServiceManagement
 
 // IMPORTANT: delete the old `@main` App struct in your project. This file replaces it.
-// Needs macOS 13 or newer (MenuBarExtra, Window, SMAppService).
-// Info.plist: add  "Application is agent (UIElement)" = YES  so there is no Dock icon.
+// Needs macOS 13 or newer.
+// Info.plist: "Application is agent (UIElement)" = YES  (no Dock icon).
 
 @main
 struct AirBridgeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        // The normal window. It is hidden at launch and opened from the menu bar.
-        Window("AirBridge", id: "main") {
-            ContentView()
-        }
-
-        // The menu bar item.
-        MenuBarExtra {
-            MenuBarView()
-        } label: {
-            MenuBarLabel()
-        }
-        .menuBarExtraStyle(.window)
+        // No SwiftUI windows: the menu bar item and the window are created by the app delegate,
+        // which gives exact control over when they open and close.
+        Settings { EmptyView() }
     }
 }
 
@@ -45,21 +36,21 @@ enum LaunchAtLogin {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var offerPanel: OfferPanelController?
+    private var statusBar: StatusBarController?
+    private var mainWindow: MainWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)          // menu bar only, no Dock icon
+
         // Touching `shared` starts Bluetooth right away, even if no window is ever opened.
         let client = GattClient.shared
 
-        // Incoming offers and the sender's security code appear in their own small panel,
-        // so they are visible even when the main window is closed.
+        // Incoming offers and the sender's security code appear in their own small panel.
         offerPanel = OfferPanelController(client: client)
 
-        // The app lives in the menu bar: close the main window that SwiftUI opens at launch.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            NSApp.windows
-                .filter { $0.canBecomeMain && $0.isVisible }
-                .forEach { $0.close() }
-        }
+        let window = MainWindowController(client: client)
+        mainWindow = window
+        statusBar = StatusBarController(client: client, openMainWindow: { window.show() })
 
         // Start at login: switched on once, on the very first run. The user can turn it off in the menu.
         if !UserDefaults.standard.bool(forKey: "login_item_initialized") {
@@ -67,8 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? LaunchAtLogin.set(true)
         }
 
-        // Finder integration: tell the Finder extension whether a phone is connected and ready,
-        // so "Send via AirBridge" is only shown then.
+        // ---- Finder integration (no App Group needed) ----
+
         client.$peerHello
             .combineLatest(client.$connectedName)
             .sink { hello, name in
@@ -77,17 +68,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
 
         DistributedNotificationCenter.default().addObserver(
-            self,
-            selector: #selector(finderRequest(_:)),
-            name: FinderBridge.requestNotification,
-            object: nil,
+            self, selector: #selector(finderQuery(_:)),
+            name: FinderBridge.queryNotification, object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(finderSend(_:)),
+            name: FinderBridge.sendNotification, object: nil,
             suspensionBehavior: .deliverImmediately
         )
     }
 
-    @objc private func finderRequest(_ note: Notification) {
-        guard let url = FinderBridge.takeRequest() else { return }   // only fresh requests are accepted
-        GattClient.shared.offerFromFinder(url)
+    @objc private func finderQuery(_ note: Notification) {
+        let client = GattClient.shared
+        FinderBridge.publish(connectedName: client.peerHello ? client.connectedName : nil)
+    }
+
+    @objc private func finderSend(_ note: Notification) {
+        guard let path = note.object as? String, !path.isEmpty else { return }
+        GattClient.shared.offerFromFinder(URL(fileURLWithPath: path))
     }
 
     // Closing the window must not quit the app.

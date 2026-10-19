@@ -34,6 +34,11 @@
     <!-- TCP file transfer -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Sharing notifications and background -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+
     <!-- Features -->
     <uses-feature
         android:name="android.hardware.bluetooth_le"
@@ -62,6 +67,56 @@
                 <action android:name="android.intent.action.MAIN" />
 
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+        </activity>
+        <!-- The background service. "connectedDevice" is the right type for Bluetooth/Wi-Fi peers. -->
+        <service
+            android:name=".AirBridgeService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- The Quick Settings tile -->
+        <service
+            android:name=".AirBridgeTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_airbridge"
+            android:label="AirBridge"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- The Decline button on the incoming-file notification -->
+        <receiver
+            android:name=".OfferActionReceiver"
+            android:exported="false" />
+
+        <!-- The security-code window: a small dialog that can show over the lock screen -->
+        <activity
+            android:name=".CodeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:showWhenLocked="true"
+            android:theme="@android:style/Theme.DeviceDefault.Light.Dialog" />
+
+        <!-- "AirBridge" in the Share menu. Transparent, so nothing flashes on screen. -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="AirBridge"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
     </application>

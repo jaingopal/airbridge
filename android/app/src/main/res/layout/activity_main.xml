@@ -3,75 +3,63 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:padding="24dp">
+    android:padding="16dp">
 
-    <Button android:id="@+id/btnScan" android:layout_width="wrap_content"
-        android:layout_height="wrap_content" android:text="Start advertising"/>
-    <Button android:id="@+id/btnStopScan" android:layout_width="wrap_content"
-        android:layout_height="wrap_content" android:text="Stop advertising"/>
+    <!-- Plain-text status: off / waiting / connected to <name> -->
+    <TextView
+        android:id="@+id/tvStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="AirBridge is off"
+        android:textSize="20sp"
+        android:paddingBottom="12dp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnOn"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Turn on" />
+
+        <Button
+            android:id="@+id/btnOff"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Turn off" />
+    </LinearLayout>
 
     <Button
-        android:id="@+id/btnToggleHotspot"
-        android:layout_width="wrap_content"
+        android:id="@+id/btnSend"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Start Hotspot" />
+        android:text="Send a file to the Mac" />
 
     <TextView
-        android:id="@+id/tvSsid"
-        android:layout_width="wrap_content"
+        android:id="@+id/tvProgress"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="24dp"
-        android:text="SSID: Not Started"
-        android:textSize="16sp" />
-
-    <TextView
-        android:id="@+id/tvPassword"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:text="Password: Not Started"
-        android:textSize="16sp" />
-
-    <TextView
-        android:id="@+id/tvBand"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:text="Band: Not Started"
-        android:textSize="16sp"
-        android:textStyle="bold" />
-
-    <Button
-    android:id="@+id/btnStartServer"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    android:text="Start TCP server" />
-
-    <EditText android:id="@+id/etFileName" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:text="holiday.mp4"
-        android:hint="File name to offer"/>
-    <Button android:id="@+id/btnOffer" android:layout_width="wrap_content"
-        android:layout_height="wrap_content" android:text="Offer file to Mac"/>
-
-    <TextView
-    android:id="@+id/tvProgress"
-    android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:text="" />
-
+        android:paddingTop="8dp"
+        android:text="" />
 
     <ScrollView
+        android:id="@+id/scrollLog"
         android:layout_width="match_parent"
-        android:layout_height="200dp">
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:paddingTop="8dp">
 
         <TextView
-        android:id="@+id/tvLog"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="Log:" />
-
+            android:id="@+id/tvLog"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:textIsSelectable="true"
+            android:textSize="12sp" />
     </ScrollView>
-
-    
-
 </LinearLayout>

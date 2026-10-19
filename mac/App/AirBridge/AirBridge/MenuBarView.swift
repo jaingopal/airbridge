@@ -1,38 +1,30 @@
 import SwiftUI
 import AppKit
 import ServiceManagement
+import FinderSync
 
-// MARK: - Icon in the menu bar
-
-struct MenuBarLabel: View {
-    @ObservedObject private var client = GattClient.shared
-
-    var body: some View {
-        Image(systemName: symbol)
-    }
-
-    private var symbol: String {
-        if client.linkActive { return "arrow.left.arrow.right.circle.fill" }
-        if client.connectedID != nil { return "antenna.radiowaves.left.and.right.circle.fill" }
-        return client.isScanning ? "antenna.radiowaves.left.and.right"
-                                 : "antenna.radiowaves.left.and.right.slash"
-    }
-}
-
-// MARK: - The pop-up
+// The pop-up shown when the menu bar icon is clicked (hosted in an NSPopover by StatusBarController).
 
 struct MenuBarView: View {
     @ObservedObject private var client = GattClient.shared
-    @Environment(\.openWindow) private var openWindow
     @State private var loginStatus = LaunchAtLogin.status
+    @State private var finderEnabled = FIFinderSyncController.isExtensionEnabled
+
+    let openMainWindow: () -> Void
+
+    init(openMainWindow: @escaping () -> Void) {
+        self.openMainWindow = openMainWindow
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // The switch: off = stop scanning, on = start scanning.
+            // The switch: off = stop scanning AND leave the phone, on = start scanning
+            // (after checking Bluetooth, Location, Wi-Fi and Downloads access).
             Toggle(isOn: Binding(get: { client.isScanning }, set: { client.setScanning($0) })) {
                 Text("Scan for phones").font(.headline)
             }
             .toggleStyle(.switch)
+            .disabled(client.linkActive)           // not while a transfer is running
 
             Text(statusLine)
                 .font(.caption)
@@ -40,7 +32,10 @@ struct MenuBarView: View {
 
             Divider()
 
-            // Names of the phones. Click one to connect. Clicking another one switches to it.
+            // Names of the phones.
+            //  - click a name to connect
+            //  - click another name to switch to it
+            //  - click the connected (blue) name to disconnect
             if client.menuDevices.isEmpty {
                 Text(client.isScanning ? "No phones found yet" : "Turn scanning on to find phones")
                     .font(.callout)
@@ -64,18 +59,20 @@ struct MenuBarView: View {
         .padding(12)
         .frame(width: 290)
         .onAppear {
-            client.scanNow()                      // look right away instead of waiting for the next scan window
+            client.scanNow()
             loginStatus = LaunchAtLogin.status
+            finderEnabled = FIFinderSyncController.isExtensionEnabled
         }
     }
 
     private var statusLine: String {
         if let name = client.connectedName {
-            return client.linkActive ? "Transferring with \(name)" : "Connected to \(name)"
+            return client.linkActive ? "Transferring with \(name)" : "Connected to \(name). Click its name to disconnect."
         }
         if client.connectingID != nil { return "Connecting..." }
+        if !client.isScanning { return "Scanning is off" }
         if client.stateText != "Bluetooth: on" { return client.stateText }
-        return client.isScanning ? "Looking for phones..." : "Scanning is off"
+        return "Looking for phones..."
     }
 
     private var transferSection: some View {
@@ -97,13 +94,19 @@ struct MenuBarView: View {
         if client.connectedID != nil {
             Button("Send file...") { pickAndSend() }
                 .disabled(!client.canOffer)
-            Button("Disconnect") { client.disconnect() }
-                .disabled(client.linkActive)
         }
 
-        Button("Open AirBridge window") {
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
+        Button("Open AirBridge window") { openMainWindow() }
+
+        // macOS does not let an app switch its own Finder extension on. This opens the right
+        // page of System Settings, where the user ticks it. It disappears once it is enabled.
+        if !finderEnabled {
+            Button("Enable Finder extension...") {
+                FIFinderSyncController.showExtensionManagementInterface()
+            }
+            Text("Adds \"Send via AirBridge\" to the right-click menu.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
 
         Toggle("Launch at login", isOn: loginBinding)
@@ -150,14 +153,22 @@ private struct DeviceRow: View {
 
     var body: some View {
         Button {
-            client.connect(device.id)          // disconnects from the current phone first, if there is one
+            if isConnected {
+                client.disconnect()                // clicking the connected phone disconnects it
+            } else {
+                client.connect(device.id)          // disconnects from the current phone first, if there is one
+            }
         } label: {
             HStack {
                 Image(systemName: "iphone")
                 Text(device.name).lineLimit(1)
                 Spacer()
                 if isConnected {
-                    Image(systemName: "checkmark")
+                    if hovering {
+                        Text("Disconnect").font(.caption)
+                    } else {
+                        Image(systemName: "checkmark")
+                    }
                 } else if isConnecting {
                     ProgressView().controlSize(.small)
                 }
@@ -173,7 +184,8 @@ private struct DeviceRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(client.linkActive)           // no switching while a transfer is running
+        .disabled(client.linkActive)               // no switching or disconnecting while a transfer is running
+        .help(isConnected ? "Click to disconnect" : "Click to connect")
         .onHover { hovering = $0 }
     }
 }
