@@ -46,59 +46,82 @@ final class WiFiJoiner {
     private let queue = DispatchQueue(label: "airbridge.wifi")
     private var previousSSID: String?
     private var previousIP: String?
+    
+    //MARK: - Cancellation
+    private let stateLock = NSLock()
+    private var generation = 0
+    private var currentProcess: Process?
+
+    /// Call from any thread. Stops a join in progress as soon as possible.
+    func cancel() {
+        stateLock.lock()
+        generation += 1
+        let p = currentProcess
+        stateLock.unlock()
+        p?.terminate()                       // kills a running networksetup
+    }
+
+    private func currentGeneration() -> Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return generation
+    }
+    private func isCancelled(_ g: Int) -> Bool { currentGeneration() != g }
 
     // MARK: - Join
 
     /// `locationAllowed`: pass true if Location permission has been granted to this app.
     /// Without it macOS hides network names from the app and joining is unreliable.
-    func join(ssid: String,
-              password: String,
-              locationAllowed: Bool,
+    func join(ssid: String, password: String, locationAllowed: Bool,
               completion: @escaping (_ success: Bool, _ ipAddress: String?) -> Void) {
+        let gen = currentGeneration()
         queue.async {
-            let result = self.joinBlocking(ssid: ssid, password: password, locationAllowed: locationAllowed)
+            let result = self.joinBlocking(ssid: ssid, password: password,
+                                           locationAllowed: locationAllowed, gen: gen)
             completion(result.0, result.1)
         }
     }
 
-    private func joinBlocking(ssid: String, password: String, locationAllowed: Bool) -> (Bool, String?) {
+    private func joinBlocking(ssid: String, password: String, locationAllowed: Bool, gen: Int) -> (Bool, String?) {
+        if isCancelled(gen) { return (false, nil) }
+
         let status = CLLocationManager().authorizationStatus
         onLog("WIFI: location status = \(status.rawValue)")
         guard let iface = CWWiFiClient.shared().interface() else {
-            onLog("WIFI: no Wi-Fi interface found on this Mac")
-            return (false, nil)
+            onLog("WIFI: no Wi-Fi interface found on this Mac"); return (false, nil)
         }
         guard iface.powerOn() else {
-            onLog("WIFI: Wi-Fi is switched off on this Mac")
-            return (false, nil)
+            onLog("WIFI: Wi-Fi is switched off on this Mac"); return (false, nil)
         }
         let ifname = iface.interfaceName ?? "en0"
-
         if !locationAllowed {
             onLog("WIFI: WARNING, Location is not allowed for this app. macOS hides network names, so scanning and joining may fail.")
         }
 
-        // Remember where we are, so restore() can go back.
         previousSSID = iface.ssid()
         previousIP = ipv4Address(of: ifname)
         onLog("WIFI: current network: \(previousSSID ?? "unknown"), IP \(previousIP ?? "none")")
 
-        // 1. PRIMARY: CoreWLAN. Scan for the network, then associate.
-        var joined = joinWithCoreWLAN(iface, ssid: ssid, password: password)
+        var joined = joinWithCoreWLAN(iface, ssid: ssid, password: password, gen: gen)
 
-        // 2. FALLBACK: networksetup (the tool System Settings also uses). It does its own scan.
-        //    Retry a few times in case the access point is still starting up.
-        if !joined && useNetworksetupFallback {
+        if !joined && useNetworksetupFallback && !isCancelled(gen) {
             onLog("WIFI: CoreWLAN failed, trying networksetup instead...")
-            let networksetupAttempts = 3
-            for attempt in 1...networksetupAttempts {
-                onLog("WIFI: joining \"\(ssid)\" with networksetup (attempt \(attempt) of \(networksetupAttempts))...")
-                if joinWithNetworksetup(interface: ifname, ssid: ssid, password: password) {
+            let attempts = 3
+            for attempt in 1...attempts {
+                if isCancelled(gen) { break }
+                onLog("WIFI: joining \"\(ssid)\" with networksetup (attempt \(attempt) of \(attempts))...")
+                if joinWithNetworksetup(interface: ifname, ssid: ssid, password: password, gen: gen) {
                     joined = true
                     break
                 }
-                if attempt < networksetupAttempts { Thread.sleep(forTimeInterval: 2) }
+                if attempt < attempts && !sleepUnlessCancelled(2, gen) { break }
             }
+        }
+
+        if isCancelled(gen) {
+            onLog("WIFI: join cancelled")
+            // Only touch the radio if we actually ended up on the phone's network.
+            if joined { _ = restoreBlocking() }
+            return (false, nil)
         }
 
         guard joined else {
@@ -107,10 +130,13 @@ final class WiFiJoiner {
             return (false, nil)
         }
 
-        // 3. Being associated is not enough: wait until DHCP has given us an address on the new network.
         onLog("WIFI: associated, waiting for an IP address...")
-        guard let ip = waitForIP(ifname, timeout: 15, notEqualTo: previousIP) else {
-            onLog("WIFI: no new IP address after 15 s. Putting the Mac back on its normal Wi-Fi.")
+        guard let ip = waitForIP(ifname, timeout: 15, notEqualTo: previousIP, gen: gen) else {
+            if isCancelled(gen) {
+                onLog("WIFI: join cancelled")
+            } else {
+                onLog("WIFI: no new IP address after 15 s. Putting the Mac back on its normal Wi-Fi.")
+            }
             _ = restoreBlocking()
             return (false, nil)
         }
@@ -148,61 +174,80 @@ final class WiFiJoiner {
 
     // MARK: - Helpers
 
-    /// Directed scan for one SSID, repeated until it shows up or the time runs out.
-    private func findNetwork(_ iface: CWInterface, ssid: String, timeout: TimeInterval) -> CWNetwork? {
-        // A scan macOS did on its own may already know it. Free to check.
-        if let cached = iface.cachedScanResults()?.first(where: { $0.ssid == ssid }) { return cached }
+    /// Sleeps in small steps. Returns false if cancelled.
+    private func sleepUnlessCancelled(_ seconds: TimeInterval, _ gen: Int) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if isCancelled(gen) { return false }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return !isCancelled(gen)
+    }
 
+    private func findNetwork(_ iface: CWInterface, ssid: String, timeout: TimeInterval, gen: Int) -> CWNetwork? {
+        if let cached = iface.cachedScanResults()?.first(where: { $0.ssid == ssid }) { return cached }
         let deadline = Date().addingTimeInterval(timeout)
         repeat {
+            if isCancelled(gen) { return nil }
             do {
                 let found = try iface.scanForNetworks(withSSID: ssid.data(using: .utf8))
                 if let match = found.first(where: { $0.ssid == ssid }) ?? found.first { return match }
             } catch {
                 onLog("WIFI: scan error: \(describe(error))")
             }
-            Thread.sleep(forTimeInterval: 0.3)      // was 1.5; a scan already takes a few seconds
+            if !sleepUnlessCancelled(0.3, gen) { return nil }
         } while Date() < deadline
         return nil
     }
 
-    /// Fallback: scan for the network, then associate with CoreWLAN (2 attempts).
-    private func joinWithCoreWLAN(_ iface: CWInterface, ssid: String, password: String) -> Bool {
+    private func joinWithCoreWLAN(_ iface: CWInterface, ssid: String, password: String, gen: Int) -> Bool {
         onLog("WIFI: looking for \"\(ssid)\" with a scan...")
-        guard var network = findNetwork(iface, ssid: ssid, timeout: 15) else {
-            onLog("WIFI: \"\(ssid)\" was not found within 15 s")
+        guard var network = findNetwork(iface, ssid: ssid, timeout: 15, gen: gen) else {
+            if !isCancelled(gen) { onLog("WIFI: \"\(ssid)\" was not found within 15 s") }
             return false
         }
         onLog("WIFI: found it (channel \(network.wlanChannel?.channelNumber ?? 0), signal \(network.rssiValue) dBm)")
 
         for attempt in 1...2 {
+            if isCancelled(gen) { return false }
             do {
                 onLog("WIFI: CoreWLAN join (attempt \(attempt) of 2)...")
                 try iface.associate(to: network, password: password.isEmpty ? nil : password)
                 return true
             } catch {
                 onLog("WIFI: CoreWLAN attempt \(attempt) failed: \(describe(error))")
-                Thread.sleep(forTimeInterval: 2)
-                if let fresh = findNetwork(iface, ssid: ssid, timeout: 6) { network = fresh }
+                if !sleepUnlessCancelled(2, gen) { return false }
+                if let fresh = findNetwork(iface, ssid: ssid, timeout: 6, gen: gen) { network = fresh }
             }
         }
         return false
     }
 
-    private func joinWithNetworksetup(interface: String, ssid: String, password: String) -> Bool {
+    private func joinWithNetworksetup(interface: String, ssid: String, password: String, gen: Int) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
         process.arguments = ["-setairportnetwork", interface, ssid, password]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
+
+        stateLock.lock()
+        if generation != gen { stateLock.unlock(); return false }   // cancelled just now
         do {
             try process.run()
         } catch {
+            stateLock.unlock()
             onLog("WIFI: could not run networksetup: \(error.localizedDescription)")
             return false
         }
+        currentProcess = process
+        stateLock.unlock()
+
         process.waitUntilExit()
+
+        stateLock.lock(); currentProcess = nil; stateLock.unlock()
+        if isCancelled(gen) { return false }
+
         let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         onLog("WIFI: networksetup says: \(output.isEmpty ? "(nothing, usually means success)" : output)")
@@ -210,9 +255,10 @@ final class WiFiJoiner {
         return !(lower.contains("failed") || lower.contains("error") || lower.contains("could not"))
     }
 
-    private func waitForIP(_ ifname: String, timeout: TimeInterval, notEqualTo old: String?) -> String? {
+    private func waitForIP(_ ifname: String, timeout: TimeInterval, notEqualTo old: String?, gen: Int? = nil) -> String? {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
+            if let g = gen, isCancelled(g) { return nil }
             if let ip = ipv4Address(of: ifname), ip != old, !ip.hasPrefix("169.254") { return ip }
             Thread.sleep(forTimeInterval: 0.1)
         }

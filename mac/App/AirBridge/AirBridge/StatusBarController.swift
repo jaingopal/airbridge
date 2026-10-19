@@ -73,12 +73,21 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         statusItem.button?.image = image
     }
 
+    private var previousApp: NSRunningApplication?
+
     @objc private func togglePopover(_ sender: Any?) {
         if popover.isShown {
-            closePopover()                  // second click on the icon: just close, nothing else
+            closePopover()
+            // Give focus back to whatever was in front before we opened.
+            previousApp?.activate(options: [])
+            previousApp = nil
             return
         }
         guard let button = statusItem.button else { return }
+
+        let front = NSWorkspace.shared.frontmostApplication
+        previousApp = (front?.processIdentifier == ProcessInfo.processInfo.processIdentifier) ? nil : front
+
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
@@ -123,6 +132,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         client.menuOpen = false
         removeClickMonitors()
+        // previousApp is consumed in togglePopover; drop it for other close paths
+        if !popover.isShown { DispatchQueue.main.async { [weak self] in self?.previousApp = nil } }
     }
 }
 

@@ -666,6 +666,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         addLog("Cancelling everything")
         scanAfterDisconnect = resumeScanning
         bumpEpoch()                              // a Wi-Fi join still in progress will see this and stop
+        joiner.cancel()
 
         // 1. A pending offer (we sent it, or we are showing it): tell the phone it is cancelled.
         if notifyPhone, let s = session {
@@ -714,6 +715,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         guard let job = linkJob else { return }
         addLog("Cancelling the transfer")
         bumpEpoch()                       // a Wi-Fi join still in progress will see this and stop
+        joiner.cancel()
         cancelLinkTimeout()
 
         // Tell the phone over Bluetooth, so it closes its port and hotspot even if the file
@@ -1110,6 +1112,8 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         incomingOffer = nil
         addLog("RX ERROR: \(object["msg"] as? String ?? "Unknown")")
         cancelLinkTimeout()
+        bumpEpoch()
+        joiner.cancel()
         clearLink()
     }
     
