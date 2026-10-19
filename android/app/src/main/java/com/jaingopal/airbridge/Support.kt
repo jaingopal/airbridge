@@ -24,6 +24,7 @@ import androidx.core.graphics.drawable.IconCompat
  * (the service keeps running) are still there when you open it again.
  */
 object AirBridgeLog {
+    const val ENABLED = false
     private val lines = ArrayDeque<String>()
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
     private val main = Handler(Looper.getMainLooper())
@@ -31,6 +32,7 @@ object AirBridgeLog {
 
     /** Safe to call from any thread. */
     fun add(message: String) {
+        if(!ENABLED) return 
         val time = synchronized(format) { format.format(Date()) }
         val line = "$time  $message"
         synchronized(lines) {
@@ -76,6 +78,14 @@ object Permissions {
 object Prefs {
     private const val FILE = "airbridge"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_SHOW_LOG = "show_log"
+
+    fun showLog(context: Context): Boolean =
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_SHOW_LOG, true)
+
+    fun setShowLog(context: Context, value: Boolean) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putBoolean(KEY_SHOW_LOG, value).apply()
+    }
 
     fun enabled(context: Context): Boolean =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, false)
@@ -91,7 +101,7 @@ object Prefs {
     fun setAskedHideIdle(context: Context) {
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putBoolean(KEY_ASKED_HIDE, true).apply()
     }
-    
+
 }
 
 /**

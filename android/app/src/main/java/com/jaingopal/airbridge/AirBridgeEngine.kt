@@ -67,6 +67,9 @@ class AirBridgeEngine private constructor(private val app: Context) {
         @Volatile var status: Status = Status(State.OFF, null)
             internal set
 
+        @Volatile var progressText: String = ""
+            internal set
+
         private val listeners = CopyOnWriteArrayList<Listener>()
 
         fun create(context: Context): AirBridgeEngine = AirBridgeEngine(context.applicationContext)
@@ -161,6 +164,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         pendingOffer?.let { closeOfferUi(it.sessionId) }
         closeOutgoing()
         progressPercent = -1
+        publishProgress("")
         Notifications.cancelTransfer(app)
         if (sessionId != null) gattServer.finishLink(sessionId)
 
@@ -209,6 +213,11 @@ class AirBridgeEngine private constructor(private val app: Context) {
         }
     }
 
+    private fun publishProgress(text: String) {
+        progressText = text
+        listeners.forEach { it.onProgress(text) }      // must NOT call publishProgress here
+    }
+
     private fun updateNotification() {
         if (!wanted) return
         val manager = app.getSystemService(NotificationManager::class.java)
@@ -229,7 +238,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
             activeSessionId = null
             closeOutgoing()
             progressPercent = -1
-            listeners.forEach { it.onProgress("") }
+            publishProgress("")
             // abort() sends ABORT over TCP and does NOT call onFinished, so stop the hotspot here.
             // stop() is called unconditionally so a hotspot that is still starting is also cancelled.
             fileTransfer.abort("The phone cancelled the transfer") { main.post { hotspot.stop() } }
@@ -382,7 +391,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         notifyOfferEnded(sessionId)                 // closes the security-code screen
         log("Starting the link for the transfer...")
         progressPercent = -1
-        listeners.forEach { it.onProgress("") }
+        publishProgress("")
 
         if (!hotspot.hasPermission()) {
             failLink(sessionId, "The phone is missing the Wi-Fi permission")
@@ -396,6 +405,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         if (hotspot.isActive) hotspot.stop()
 
         activeSessionId = sessionId
+        publishProgress("Setting up the connection...")
         updateNotification()
 
         // Open the listening port BEFORE the Mac can possibly connect.
@@ -434,6 +444,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         gattServer.sendLinkError(sessionId, message)
         gattServer.finishLink(sessionId)
         if (activeSessionId == sessionId) activeSessionId = null
+        publishProgress("")
         closeOutgoing()
         Notifications.showResult(app, "Transfer could not start", message)
         updateNotification()
@@ -447,7 +458,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         activeSessionId = null
         closeOutgoing()
         progressPercent = -1
-        listeners.forEach { it.onProgress("") }
+        publishProgress("")
         // abort() closes the TCP port. onFinished is not called, so stop the hotspot here.
         fileTransfer.abort("The Mac cancelled") {
             main.post { if (hotspot.isActive) hotspot.stop() }
@@ -465,7 +476,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         main.post {
             if (activeSessionId == null) return@post
             progressPercent = percent
-            listeners.forEach { it.onProgress(text) }
+            publishProgress(text)
             val now = SystemClock.elapsedRealtime()
             if (now - lastNotificationUpdate > 1000) {
                 lastNotificationUpdate = now
@@ -481,7 +492,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         activeSessionId = null
         closeOutgoing()
         progressPercent = -1
-        listeners.forEach { it.onProgress("") }
+        publishProgress("")
         Notifications.showResult(app, if (success) "Transfer complete" else "Transfer failed", message)
         updateNotification()
     }

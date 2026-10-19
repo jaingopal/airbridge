@@ -1,37 +1,52 @@
 package com.jaingopal.airbridge
 
+import android.app.NotificationManager
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.provider.Settings
+import android.view.View
 import android.widget.Button
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import android.app.NotificationManager
-import android.content.Intent
-import android.provider.Settings
+import androidx.appcompat.widget.SwitchCompat
 
 /**
- * The app screen. It is now only a window onto the service:
- *   - the status (as plain text),
- *   - Turn on / Turn off,
- *   - Send a file to the Mac,
- *   - the progress line and the log.
- *
- * All the Bluetooth, Wi-Fi and transfer work happens in AirBridgeService / AirBridgeEngine, so it keeps
- * running when this screen is closed. The security code and Accept / Decline are NOT here any more:
- * they are in the notification and in the CodeActivity pop-up.
+ * The app screen: a window onto the service. Status card, Turn on/off, Send a file,
+ * transfer progress, and an optional debug log.
  */
 class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
 
     companion object {
         const val EXTRA_AUTO_START = "auto_start"
+
+        private val GREY = Color.parseColor("#888888")
+        private val AMBER = Color.parseColor("#F5A623")
+        private val BLUE = Color.parseColor("#2F80ED")
+        private val GREEN = Color.parseColor("#27AE60")
+        private val RED = Color.parseColor("#EB5757")
     }
 
+    private lateinit var statusDot: View
     private lateinit var tvStatus: TextView
+    private lateinit var tvStatusSub: TextView
+    private lateinit var btnToggle: Button
+    private lateinit var btnSend: Button
+    private lateinit var btnCancelTransfer: Button
+    private lateinit var progressCard: View
     private lateinit var tvProgress: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var logSection: View
+    private lateinit var swLog: SwitchCompat
     private lateinit var tvLog: TextView
     private lateinit var scrollLog: ScrollView
+
+    private var transferring = false
 
     private val logListener: (String) -> Unit = { line ->
         tvLog.append("\n$line")
@@ -53,7 +68,6 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         }
     }
 
-
     // The system file picker. Works for any file, no storage permission needed.
     private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -63,7 +77,6 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
             Toast.makeText(this, "Turn AirBridge on first", Toast.LENGTH_LONG).show()
             return@registerForActivityResult
         }
-        // Open the file right away and keep it open (see FileSource).
         val opened = FileSource.open(this, uri)
         if (opened == null) {
             Toast.makeText(this, "Can't read that file (empty, or its size is unknown)", Toast.LENGTH_LONG).show()
@@ -83,26 +96,45 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        statusDot = findViewById(R.id.statusDot)
         tvStatus = findViewById(R.id.tvStatus)
+        tvStatusSub = findViewById(R.id.tvStatusSub)
+        btnToggle = findViewById(R.id.btnToggle)
+        btnSend = findViewById(R.id.btnSend)
+        btnCancelTransfer = findViewById(R.id.btnCancelTransfer)
+        progressCard = findViewById(R.id.progressCard)
         tvProgress = findViewById(R.id.tvProgress)
+        progressBar = findViewById(R.id.progressBar)
+        logSection = findViewById(R.id.logSection)
+        swLog = findViewById(R.id.swLog)
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
 
-        findViewById<Button>(R.id.btnOn).setOnClickListener { turnOn() }
-        findViewById<Button>(R.id.btnOff).setOnClickListener { AirBridgeService.stop(this) }
-        findViewById<Button>(R.id.btnSend).setOnClickListener { pickFile.launch(arrayOf("*/*")) }
+        btnToggle.setOnClickListener {
+            if (AirBridgeEngine.status.state == AirBridgeEngine.State.OFF) turnOn()
+            else AirBridgeService.stop(this)
+        }
+        btnSend.setOnClickListener { pickFile.launch(arrayOf("*/*")) }
+        btnCancelTransfer.setOnClickListener { AirBridgeEngine.current?.cancelTransfer() }
+
+        setupLogSection()
+
         if (savedInstanceState == null) handleAutoStart(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoStart(intent)
     }
 
     override fun onStart() {
         super.onStart()
         AirBridgeEngine.addListener(this)
-        AirBridgeLog.addListener(logListener)
-
-        // Show what happened while the screen was closed.
-        tvLog.text = AirBridgeLog.snapshot().joinToString("\n")
-        scrollLog.post { scrollLog.fullScroll(ScrollView.FOCUS_DOWN) }
+        if (AirBridgeLog.ENABLED) AirBridgeLog.addListener(logListener)
+        refreshLog()
         render(AirBridgeEngine.status)
+        renderProgress(AirBridgeEngine.progressText)
     }
 
     override fun onStop() {
@@ -111,10 +143,57 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         super.onStop()
     }
 
+    // ------------------------------------------------------------------ debug log
+
+    private fun setupLogSection() {
+        if (!AirBridgeLog.ENABLED) {
+            logSection.visibility = View.GONE
+            return
+        }
+        swLog.isChecked = Prefs.showLog(this)
+        scrollLog.visibility = if (swLog.isChecked) View.VISIBLE else View.GONE
+        swLog.setOnCheckedChangeListener { _, checked ->
+            Prefs.setShowLog(this, checked)
+            scrollLog.visibility = if (checked) View.VISIBLE else View.GONE
+            if (checked) refreshLog()
+        }
+    }
+
+    private fun refreshLog() {
+        if (!AirBridgeLog.ENABLED) return
+        tvLog.text = AirBridgeLog.snapshot().joinToString("\n")
+        scrollLog.post { scrollLog.fullScroll(ScrollView.FOCUS_DOWN) }
+    }
+
+    // ------------------------------------------------------------------ engine callbacks
+
     override fun onStatusChanged(status: AirBridgeEngine.Status) = render(status)
 
-    override fun onProgress(text: String) {
+    override fun onProgress(text: String) = renderProgress(text)
+
+    private fun renderProgress(text: String) {
+        transferring = text.isNotEmpty()
+        progressCard.visibility = if (transferring) View.VISIBLE else View.GONE
         tvProgress.text = text
+
+        // Text like "42%  ..." has a percentage. Anything else ("Setting up...") is shown as a spinner bar.
+        val percent = if ('%' in text) text.substringBefore('%').trim().toIntOrNull() else null
+        if (percent == null) {
+            if (!progressBar.isIndeterminate) progressBar.isIndeterminate = true
+        } else {
+            if (progressBar.isIndeterminate) progressBar.isIndeterminate = false
+            progressBar.progress = percent
+        }
+        updateSendButton(AirBridgeEngine.status)
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    /** The tile opened the app: do the same as the "Turn on" button. */
+    private fun handleAutoStart(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) != true) return
+        intent.removeExtra(EXTRA_AUTO_START)
+        turnOn()
     }
 
     private fun turnOn() {
@@ -134,7 +213,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
     /** Opens the "AirBridge idle" channel settings once, so the user can switch it off. */
     private fun offerToHideIdleNotification() {
         if (Prefs.askedHideIdle(this)) return
-        Notifications.createChannels(this)          // make sure the channel exists
+        Notifications.createChannels(this)
         val manager = getSystemService(NotificationManager::class.java)
         val blocked = manager.getNotificationChannel(Notifications.CH_IDLE)?.importance ==
             NotificationManager.IMPORTANCE_NONE
@@ -148,28 +227,32 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         )
     }
 
+    // ------------------------------------------------------------------ drawing
 
     private fun render(status: AirBridgeEngine.Status) {
-        tvStatus.text = when (status.state) {
-            AirBridgeEngine.State.OFF -> "AirBridge is off"
-            AirBridgeEngine.State.STARTING -> "Starting..."
-            AirBridgeEngine.State.ADVERTISING -> "On. Waiting for a Mac to connect"
-            AirBridgeEngine.State.CONNECTED -> "Connected to ${status.peerName ?: "a Mac"}"
-            AirBridgeEngine.State.BLUETOOTH_OFF -> "On, but Bluetooth is off. Turn it on."
+        val (color, title, sub) = when (status.state) {
+            AirBridgeEngine.State.OFF ->
+                Triple(GREY, "AirBridge is off", "Turn on to let your Mac find this phone")
+            AirBridgeEngine.State.STARTING ->
+                Triple(AMBER, "Starting...", "")
+            AirBridgeEngine.State.ADVERTISING ->
+                Triple(BLUE, "Waiting for a Mac", "Open AirBridge on your Mac")
+            AirBridgeEngine.State.CONNECTED ->
+                Triple(GREEN, "Connected", status.peerName ?: "a Mac")
+            AirBridgeEngine.State.BLUETOOTH_OFF ->
+                Triple(RED, "Bluetooth is off", "Turn it on, then start AirBridge")
         }
+        (statusDot.background.mutate() as GradientDrawable).setColor(color)
+        tvStatus.text = title
+        tvStatusSub.text = sub
+        tvStatusSub.visibility = if (sub.isEmpty()) View.GONE else View.VISIBLE
+
+        btnToggle.text = if (status.state == AirBridgeEngine.State.OFF) "Turn on" else "Turn off"
+        updateSendButton(status)
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleAutoStart(intent)
+    /** "Send a file" works only when a Mac is connected and no transfer is running. */
+    private fun updateSendButton(status: AirBridgeEngine.Status) {
+        btnSend.isEnabled = status.state == AirBridgeEngine.State.CONNECTED && !transferring
     }
-
-    /** The tile opened the app: do the same as the "Turn on" button. */
-    private fun handleAutoStart(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) != true) return
-        intent.removeExtra(EXTRA_AUTO_START)      // so it only runs once
-        turnOn()
-    }
-    
 }

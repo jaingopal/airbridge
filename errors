@@ -1,2 +1,2 @@
-1. when i am on somewhere and the app is open, and the transfer is from phone to mac but i am not on the window of app, so it takes me to the app window which i don't want 
-2. if i turn off my airbridge on phone and it was connected to mac but i don't see the app and then turn on airbridge on phone , so my mac thinks it is still connected to the airbridge which it is not 
+1. when i open an icon by clicking on it, and if i try to close the icon by clicking on it again, it takes me to the app window if it is open 
+2. progress bar stays even after it is done 

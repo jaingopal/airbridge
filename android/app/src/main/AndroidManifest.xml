@@ -102,8 +102,9 @@
             android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleTask"
+            android:taskAffinity="com.jaingopal.airbridge.code"
             android:showWhenLocked="true"
-            android:theme="@android:style/Theme.DeviceDefault.Light.Dialog" />
+            android:theme="@style/Theme.Airbridge.Code" />
 
         <!-- "AirBridge" in the Share menu. Transparent, so nothing flashes on screen. -->
         <activity

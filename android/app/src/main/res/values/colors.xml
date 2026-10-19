@@ -7,4 +7,10 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <color name="ab_bg">#0E1116</color>
+    <color name="ab_card">#181C23</color>
+    <color name="ab_stroke">#2C333F</color>
+    <color name="ab_text">#E8EAED</color>
+    <color name="ab_muted">#9AA0A6</color>
+    <color name="ab_accent">#4C8DFF</color>
 </resources>

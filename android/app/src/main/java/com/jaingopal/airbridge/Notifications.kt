@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.text.format.Formatter
 import androidx.core.app.NotificationCompat
+import android.widget.RemoteViews
 
 /** All notifications AirBridge shows. */
 object Notifications {
@@ -122,19 +123,29 @@ object Notifications {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val size = Formatter.formatFileSize(context, offer.fileSize)
+        val title = "${offer.peerName} wants to send a file"
+        val detail = "${offer.fileName} ($size)"
+
+        // Buttons live inside the notification itself, so they show even when it is collapsed.
+        val view = RemoteViews(context.packageName, R.layout.notification_offer).apply {
+            setTextViewText(R.id.offerTitle, title)
+            setTextViewText(R.id.offerText, detail)
+            setOnClickPendingIntent(R.id.offerAccept, codeScreen)   // opens the security-code screen
+            setOnClickPendingIntent(R.id.offerDecline, decline)
+        }
 
         val notification = NotificationCompat.Builder(context, CH_OFFER)
             .setSmallIcon(R.drawable.ic_airbridge)
-            .setContentTitle("${offer.peerName} wants to send a file")
-            .setContentText("${offer.fileName} ($size)")
-            .setStyle(NotificationCompat.BigTextStyle().bigText("${offer.fileName} ($size)\nTap Accept to see the security code."))
+            .setContentTitle(title)
+            .setContentText(detail)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            .setCustomContentView(view)
+            .setCustomBigContentView(view)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setOngoing(true)                       // can't be swiped away by accident
-            .setTimeoutAfter(45_000)                // the receiver's prompt also expires after 45 s
+            .setOngoing(true)
+            .setTimeoutAfter(45_000)
             .setContentIntent(codeScreen)
-            .addAction(0, "Accept", codeScreen)
-            .addAction(0, "Decline", decline)
             .build()
 
         context.getSystemService(NotificationManager::class.java).notify(ID_OFFER, notification)
