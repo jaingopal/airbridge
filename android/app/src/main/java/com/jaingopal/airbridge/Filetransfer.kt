@@ -2,7 +2,7 @@ package com.jaingopal.airbridge
 
 import android.content.ContentValues
 import android.content.Context
-import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -57,7 +57,7 @@ class FileTransfer(
         val weAreSender: Boolean,
         val fileName: String,           // name from the OFFER
         val fileSize: Long,             // size from the OFFER, used for the size check
-        val sourceUri: Uri?,            // only needed when sending
+        val sourceFd: ParcelFileDescriptor?,    // only needed when sending: the file, already open
         val keys: AirBridgeCrypto.SessionKeys   // session keys from GattServer
     )
 
@@ -217,9 +217,8 @@ class FileTransfer(
     private fun sendFile(exp: Expected, link: Link): String {
         val output = link.output
         val coder = link.coder
-        val uri = exp.sourceUri ?: throw TransferException("No file was selected on the phone")
-        val source = context.contentResolver.openInputStream(uri)
-            ?: throw TransferException("Could not open the selected file")
+        val fd = exp.sourceFd ?: throw TransferException("No file was selected on the phone")
+        val source = ParcelFileDescriptor.AutoCloseInputStream(fd)      // closing it closes the file too
 
         val meter = Meter(exp.fileSize)
         val buffer = ByteArray(CHUNK_SIZE)

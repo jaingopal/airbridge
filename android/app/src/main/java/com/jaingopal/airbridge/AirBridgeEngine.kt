@@ -1,0 +1,473 @@
+package com.jaingopal.airbridge
+
+import android.app.NotificationManager
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.wifi.WifiManager
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Everything that used to live in MainActivity: the GATT server, advertising, the hotspot and the
+ * file transfer. It is created and owned by [AirBridgeService], so it keeps working when the app
+ * screen is closed.
+ *
+ * Threading: BLE and transfer callbacks arrive on background threads. Every one of them is moved to
+ * the main thread (via [main]) before it touches engine state. Public functions may be called from
+ * the main thread.
+ *
+ * Battery: while ON and no Mac is connected the phone advertises. As soon as a Mac connects,
+ * advertising STOPS (the state stays CONNECTED). When the Mac disconnects, advertising resumes.
+ */
+class AirBridgeEngine private constructor(private val app: Context) {
+
+    enum class State { OFF, STARTING, ADVERTISING, CONNECTED, BLUETOOTH_OFF }
+
+    /** What the tile, the notification and the app screen show. */
+    data class Status(val state: State, val peerName: String?)
+
+    interface Listener {
+        fun onStatusChanged(status: Status) {}
+        fun onProgress(text: String) {}
+        /** The offer with this session id is over (answered, cancelled, expired). Close its screen. */
+        fun onOfferEnded(sessionId: String) {}
+    }
+
+    /** An offer from the Mac that waits for the user. */
+    class PendingOffer(
+        val sessionId: String,
+        val peerName: String,
+        val fileName: String,
+        val fileSize: Long,
+        val code: String
+    )
+
+    /** A file the phone offered. The file is held OPEN so that it can be read later. */
+    private class Outgoing(
+        val sessionId: String,
+        val fd: ParcelFileDescriptor,
+        val fileName: String,
+        val fileSize: Long
+    )
+
+    companion object {
+        @Volatile var current: AirBridgeEngine? = null
+            internal set
+
+        @Volatile var status: Status = Status(State.OFF, null)
+            internal set
+
+        private val listeners = CopyOnWriteArrayList<Listener>()
+
+        fun create(context: Context): AirBridgeEngine = AirBridgeEngine(context.applicationContext)
+        fun addListener(listener: Listener) { listeners.addIfAbsent(listener) }
+        fun removeListener(listener: Listener) { listeners.remove(listener) }
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+
+    private var wanted = false                  // true between start() and stop()
+    private var peerName: String? = null
+    private var bluetoothOffHandled = false
+
+    @Volatile private var activeSessionId: String? = null    // the session whose link/transfer is running
+    private var pendingOffer: PendingOffer? = null           // phone is receiver, waiting for the user
+    private var outgoing: Outgoing? = null                   // phone is sender
+    private var progressPercent = -1
+    private var lastNotificationUpdate = 0L
+
+    // ------------------------------------------------------------------ the parts
+
+    private val hotspot = Hotspot(app).also { it.onLog = { message -> log(message) } }
+
+    private val bleAdvertiser = BleAdvertiser(app) { message -> log(message) }
+
+    private val gattServer = GattServer(
+        context = app,
+        onLog = { message -> log(message) },
+        onIncomingOffer = { sessionId, peerName, fileName, size, code ->
+            main.post { onIncomingOffer(PendingOffer(sessionId, peerName, fileName, size, code)) }
+        },
+        onOfferCancelled = { main.post { onOfferCancelled() } },
+        onLinkNeeded = { sessionId, weAreSender, fileName, fileSize, keys ->
+            main.post { startLinkFor(sessionId, weAreSender, fileName, fileSize, keys) }
+        },
+        onLinkCancelled = { sessionId -> main.post { cancelLinkFromMac(sessionId) } },
+        onPeerState = { connected, name -> main.post { onPeerState(connected, name) } }
+    )
+
+    private val fileTransfer = FileTransfer(
+        context = app,
+        onLog = { message -> log(message) },
+        onProgress = { done, total, bytesPerSecond -> onTransferProgress(done, total, bytesPerSecond) },
+        onFinished = { _, success, message -> main.post { onTransferFinished(success, message) } }
+    )
+
+    private fun log(message: String) = AirBridgeLog.add(message)
+
+    // ------------------------------------------------------------------ on / off
+
+    fun start() {
+        if (wanted) return
+        wanted = true
+        current = this
+        registerReceivers()
+        log("AirBridge turned on")
+
+        val adapter = (app.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        if (adapter == null || !adapter.isEnabled) {
+            log("Bluetooth is off. AirBridge will start advertising when it is turned on.")
+            bluetoothOffHandled = true
+            publish(State.BLUETOOTH_OFF)
+            return
+        }
+        publish(State.STARTING)
+        beginBle()
+    }
+
+    /** Starts the GATT server, and advertising once the server is ready. */
+    private fun beginBle() {
+        gattServer.start {
+            // This callback comes from a Bluetooth thread.
+            main.post {
+                if (!wanted) return@post
+                bleAdvertiser.start()
+                publish(State.ADVERTISING)
+            }
+        }
+    }
+
+    /** Turns everything off: aborts a running transfer, stops advertising and the GATT server. */
+    fun stop() {
+        if (!wanted) return
+        wanted = false
+        unregisterReceivers()
+
+        val sessionId = activeSessionId
+        log("AirBridge turned off (active link: ${sessionId ?: "none"})")
+        activeSessionId = null
+        pendingOffer?.let { closeOfferUi(it.sessionId) }
+        closeOutgoing()
+        progressPercent = -1
+        if (sessionId != null) gattServer.finishLink(sessionId)
+
+        // Say goodbye over TCP first; the hotspot is stopped only after that.
+        fileTransfer.abort("The phone stopped the transfer") {
+            main.post { if (hotspot.isActive) hotspot.stop() }
+        }
+        bleAdvertiser.stop()
+        gattServer.stop()
+
+        peerName = null
+        current = null
+        val off = Status(State.OFF, null)
+        status = off
+        listeners.forEach { it.onStatusChanged(off) }
+        AirBridgeTileService.refresh()
+    }
+
+    // ------------------------------------------------------------------ connection state
+
+    private fun onPeerState(connected: Boolean, name: String?) {
+        if (!wanted || bluetoothOffHandled) return
+        peerName = name
+        if (connected) {
+            bleAdvertiser.stop()                    // a Mac is connected: advertising is no longer needed
+            publish(State.CONNECTED)
+        } else {
+            log("The Mac disconnected. Advertising again.")
+            bleAdvertiser.stop()
+            bleAdvertiser.start()
+            publish(State.ADVERTISING)
+        }
+    }
+
+    private fun publish(state: State) {
+        val newStatus = Status(state, if (state == State.CONNECTED) peerName else null)
+        status = newStatus
+        listeners.forEach { it.onStatusChanged(newStatus) }
+        AirBridgeTileService.refresh()
+        updateNotification()
+    }
+
+    private fun updateNotification() {
+        if (!wanted) return
+        val text = when {
+            activeSessionId != null ->
+                if (progressPercent >= 0) "Transferring... $progressPercent%" else "Transferring..."
+            status.state == State.BLUETOOTH_OFF -> "Waiting for Bluetooth"
+            status.state == State.CONNECTED -> "Connected to ${peerName ?: "a Mac"}"
+            status.state == State.ADVERTISING -> "Waiting for a Mac"
+            else -> "Starting..."
+        }
+        val progress = if (activeSessionId != null) progressPercent else -1
+        app.getSystemService(NotificationManager::class.java)
+            .notify(Notifications.ID_FOREGROUND, Notifications.foreground(app, text, progress))
+    }
+
+    // ------------------------------------------------------------------ Bluetooth and Wi-Fi switches
+
+    private val bluetoothReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> main.post { onBluetoothOff() }
+                BluetoothAdapter.STATE_ON -> main.post { onBluetoothOn() }
+            }
+        }
+    }
+
+    private val wifiReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != WifiManager.WIFI_STATE_CHANGED_ACTION) return
+            val state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
+            if (state == WifiManager.WIFI_STATE_DISABLED) main.post {
+                if (hotspot.isActive) {
+                    // The Wi-Fi stack is gone, so asking it to remove the group would just fail.
+                    log("Wi-Fi was switched off while the hotspot was running")
+                    hotspot.reset()
+                }
+            }
+        }
+    }
+
+    private fun registerReceivers() {
+        // Both are protected system broadcasts, so RECEIVER_EXPORTED is safe: apps cannot fake them.
+        ContextCompat.registerReceiver(
+            app, bluetoothReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED
+        )
+        ContextCompat.registerReceiver(
+            app, wifiReceiver, IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION), ContextCompat.RECEIVER_EXPORTED
+        )
+    }
+
+    private fun unregisterReceivers() {
+        try { app.unregisterReceiver(bluetoothReceiver) } catch (_: Exception) {}
+        try { app.unregisterReceiver(wifiReceiver) } catch (_: Exception) {}
+    }
+
+    private fun onBluetoothOff() {
+        if (!wanted || bluetoothOffHandled) return          // TURNING_OFF and OFF both arrive
+        bluetoothOffHandled = true
+        try { bleAdvertiser.stop() } catch (_: Exception) {}
+        gattServer.handleBluetoothOff()
+        pendingOffer?.let { closeOfferUi(it.sessionId) }
+        outgoing?.let { if (activeSessionId != it.sessionId) { notifyOfferEnded(it.sessionId); closeOutgoing() } }
+        peerName = null
+        if (activeSessionId != null) log("Bluetooth is off, but the transfer continues over Wi-Fi")
+        log("Bluetooth is off. AirBridge will resume when it is turned on.")
+        publish(State.BLUETOOTH_OFF)
+    }
+
+    private fun onBluetoothOn() {
+        bluetoothOffHandled = false
+        if (!wanted) return
+        log("Bluetooth is on again. Resuming.")
+        publish(State.STARTING)
+        // The adapter needs a moment before its advertiser is usable.
+        main.postDelayed({ if (wanted && !bluetoothOffHandled) beginBle() }, 700)
+    }
+
+    // ------------------------------------------------------------------ receiving an offer
+
+    private fun onIncomingOffer(offer: PendingOffer) {
+        pendingOffer = offer
+        log("Incoming file \"${offer.fileName}\" from ${offer.peerName}. Waiting for you in the notification.")
+        Notifications.showIncomingOffer(app, offer)
+    }
+
+    fun hasPendingOffer(sessionId: String): Boolean = pendingOffer?.sessionId == sessionId
+
+    /** The user answered. Accepting makes the phone the receiver and starts the link. */
+    fun respond(sessionId: String, accept: Boolean) {
+        main.post {
+            if (pendingOffer?.sessionId == sessionId) closeOfferUi(sessionId)
+            gattServer.respond(sessionId, accept)
+        }
+    }
+
+    private fun closeOfferUi(sessionId: String) {
+        if (pendingOffer?.sessionId == sessionId) pendingOffer = null
+        Notifications.cancelOffer(app)
+        notifyOfferEnded(sessionId)
+    }
+
+    private fun notifyOfferEnded(sessionId: String) {
+        listeners.forEach { it.onOfferEnded(sessionId) }
+    }
+
+    /** An offer went away: the sender cancelled, it expired, the Mac disconnected, or the Mac declined ours. */
+    private fun onOfferCancelled() {
+        val pending = pendingOffer
+        if (pending != null) {
+            log("The offer from ${pending.peerName} is over")
+            closeOfferUi(pending.sessionId)
+            return
+        }
+        val out = outgoing
+        if (out != null && activeSessionId != out.sessionId) {
+            log("Your offer \"${out.fileName}\" was declined, cancelled or timed out")
+            Notifications.showResult(app, "Offer not accepted", "\"${out.fileName}\" was not accepted.")
+            notifyOfferEnded(out.sessionId)
+            closeOutgoing()
+        }
+    }
+
+    // ------------------------------------------------------------------ sending an offer
+
+    /**
+     * Offer a file to the connected Mac. [fd] must already be open (see FileSource): it is read later,
+     * after the Mac accepts. Returns the session id and the code to show, or null if not possible
+     * (the caller must then close [fd]).
+     */
+    fun offerFile(fd: ParcelFileDescriptor, fileName: String, fileSize: Long): GattServer.OfferStarted? {
+        if (!wanted) return null
+        if (outgoing != null || activeSessionId != null || pendingOffer != null) {
+            log("Can't offer: another transfer is in progress")
+            return null
+        }
+        val started = gattServer.offer(fileName, fileSize) ?: return null
+        outgoing = Outgoing(started.sessionId, fd, fileName, fileSize)
+        return started
+    }
+
+    /** The user cancelled their own offer before the Mac answered. */
+    fun cancelOutgoing(sessionId: String) {
+        main.post {
+            val out = outgoing ?: return@post
+            if (out.sessionId != sessionId || activeSessionId == sessionId) return@post
+            gattServer.cancelOffer(sessionId)
+            notifyOfferEnded(sessionId)
+            closeOutgoing()
+        }
+    }
+
+    private fun closeOutgoing() {
+        outgoing?.let { try { it.fd.close() } catch (_: Exception) {} }
+        outgoing = null
+    }
+
+    // ------------------------------------------------------------------ the link and the transfer
+
+    private fun startLinkFor(
+        sessionId: String,
+        weAreSender: Boolean,
+        fileName: String,
+        fileSize: Long,
+        keys: AirBridgeCrypto.SessionKeys
+    ) {
+        if (!wanted) return
+        notifyOfferEnded(sessionId)                 // closes the security-code screen
+        log("Starting the link for the transfer...")
+        progressPercent = -1
+        listeners.forEach { it.onProgress("") }
+
+        if (!hotspot.hasPermission()) {
+            failLink(sessionId, "The phone is missing the Wi-Fi permission")
+            return
+        }
+        val source = outgoing?.takeIf { it.sessionId == sessionId }
+        if (weAreSender && source == null) {
+            failLink(sessionId, "No file is selected on the phone")
+            return
+        }
+        if (hotspot.isActive) hotspot.stop()
+
+        activeSessionId = sessionId
+        updateNotification()
+
+        // Open the listening port BEFORE the Mac can possibly connect.
+        val port = fileTransfer.start(
+            FileTransfer.Expected(sessionId, weAreSender, fileName, fileSize, source?.fd, keys)
+        )
+        if (port < 0) {
+            failLink(sessionId, "The phone could not open a port")
+            return
+        }
+
+        hotspot.start { result ->
+            result.onSuccess { info ->
+                log("Hotspot ready: ${info.ssid} (${info.band}), port $port")
+                // GattServer seals these details before sending them over Bluetooth.
+                gattServer.sendHotspot(sessionId, info.ssid, info.password, info.host, port)
+            }
+            result.onFailure { e ->
+                log("Hotspot failed: ${e.message}")
+                val problem = (e as? Hotspot.HotspotException)?.problem
+                fileTransfer.stop()
+                if (problem == Hotspot.Problem.WIFI_OFF) {
+                    Notifications.showResult(
+                        app, "Turn on Wi-Fi",
+                        "AirBridge needs the Wi-Fi switch on (you do not need to connect to a network). Tap to open Wi-Fi settings.",
+                        Intent(Settings.ACTION_WIFI_SETTINGS)
+                    )
+                }
+                failLink(sessionId, e.message ?: "Hotspot failed")
+            }
+        }
+    }
+
+    /** Tells the Mac the link failed and forgets the session keys. */
+    private fun failLink(sessionId: String, message: String) {
+        gattServer.sendLinkError(sessionId, message)
+        gattServer.finishLink(sessionId)
+        if (activeSessionId == sessionId) activeSessionId = null
+        closeOutgoing()
+        Notifications.showResult(app, "Transfer could not start", message)
+        updateNotification()
+    }
+
+    /** The Mac told us (over Bluetooth) that it cancelled. */
+    private fun cancelLinkFromMac(sessionId: String) {
+        if (activeSessionId != sessionId) return
+        log("The Mac cancelled the transfer")
+        activeSessionId = null
+        closeOutgoing()
+        progressPercent = -1
+        listeners.forEach { it.onProgress("") }
+        // abort() closes the TCP port. onFinished is not called, so stop the hotspot here.
+        fileTransfer.abort("The Mac cancelled") {
+            main.post { if (hotspot.isActive) hotspot.stop() }
+        }
+        updateNotification()
+    }
+
+    private fun onTransferProgress(done: Long, total: Long, bytesPerSecond: Double) {
+        val percent = if (total > 0) (done * 100 / total).toInt() else 0
+        val text = String.format(
+            Locale.US, "%d%%   %.1f / %.1f MB   %.1f MB/s (%.0f Mbit/s)",
+            percent, done / 1e6, total / 1e6, bytesPerSecond / 1e6, bytesPerSecond * 8 / 1e6
+        )
+        main.post {
+            progressPercent = percent
+            listeners.forEach { it.onProgress(text) }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastNotificationUpdate > 1000) {      // do not redraw the notification every 250 ms
+                lastNotificationUpdate = now
+                updateNotification()
+            }
+        }
+    }
+
+    private fun onTransferFinished(success: Boolean, message: String) {
+        log((if (success) "TRANSFER OK: " else "TRANSFER FAILED: ") + message)
+        hotspot.stop()                          // the Mac can now go back to its own Wi-Fi
+        activeSessionId?.let { gattServer.finishLink(it) }
+        activeSessionId = null
+        closeOutgoing()
+        progressPercent = -1
+        listeners.forEach { it.onProgress("") }
+        Notifications.showResult(app, if (success) "Transfer complete" else "Transfer failed", message)
+        updateNotification()
+    }
+}

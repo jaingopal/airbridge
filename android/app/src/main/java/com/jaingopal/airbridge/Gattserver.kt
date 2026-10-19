@@ -55,7 +55,8 @@ class GattServer(
         fileSize: Long,
         keys: AirBridgeCrypto.SessionKeys
     ) -> Unit,
-    private val onLinkCancelled: (sessionId: String) -> Unit
+    private val onLinkCancelled: (sessionId: String) -> Unit,
+    private val onPeerState: (connected: Boolean, name: String?) -> Unit
 ) {
     companion object {
         // Must match PROTOCOL.md and the Mac app exactly.
@@ -159,6 +160,13 @@ class GattServer(
 
     private fun conn(device: BluetoothDevice): Conn? =
         synchronized(conns) { conns[device.address] }
+
+    /** Tells the service whether any Mac is connected, and the name of the first one that said hello. */
+    private fun reportPeers() {
+        val all = synchronized(conns) { conns.values.toList() }
+        val named = all.firstOrNull { it.gotHello }
+        onPeerState(all.isNotEmpty(), named?.peerName)
+    }
 
     // ---------------------------------------------------------------- server
 
@@ -304,6 +312,7 @@ fun handleBluetoothOff() {
                     // A new Conn means a NEW ephemeral key pair for this BLE connection.
                     synchronized(conns) { conns[device.address] = Conn(device) }
                     onLog("Mac connected: ${device.address}")
+                    reportPeers()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     val gone = synchronized(conns) { conns.remove(device.address) }
@@ -323,6 +332,7 @@ fun handleBluetoothOff() {
                             }
                         }
                     }
+                    reportPeers()
                 }
             }
         }
@@ -425,6 +435,8 @@ fun handleBluetoothOff() {
             conn.peerName = json.optString("name", "Mac")
             conn.gotHello = true
         }
+
+        reportPeers()
 
         onLog(
             "RX HELLO from ${conn.peerName} (${json.optString("platform")}), " +
@@ -609,6 +621,19 @@ fun handleBluetoothOff() {
             }
         }
         accepted?.let { onLinkNeeded(it.id, it.weAreSender, it.fileName, it.fileSize, it.keys) }
+    }
+
+    /** The user cancelled an offer THIS phone made, before the Mac answered. */
+    fun cancelOffer(sessionId: String) {
+        val conn = synchronized(conns) { conns.values.firstOrNull { it.session?.id == sessionId } } ?: return
+        synchronized(conn) {
+            val s = conn.session
+            if (s == null || !s.weAreSender || s.id != sessionId) return
+            cancelTimeout(conn)
+            conn.session = null
+            sendJson(conn, JSONObject().put("t", "reject").put("session_id", sessionId).put("reason", "cancelled"))
+            onLog("You cancelled the offer \"${s.fileName}\"")
+        }
     }
 
     /**
