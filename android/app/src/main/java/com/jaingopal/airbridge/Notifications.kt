@@ -124,7 +124,7 @@ object Notifications {
 
 
     /** Progress notification. It exists only while a transfer is running. */
-    fun transfer(context: Context, text: String, progress: Int): Notification {
+    fun transfer(context: Context, title: String, text: String, progress: Int): Notification {
         val cancel = PendingIntent.getService(
             context, 1,
             Intent(context, AirBridgeService::class.java).setAction(AirBridgeService.ACTION_CANCEL_TRANSFER),
@@ -132,10 +132,11 @@ object Notifications {
         )
         val builder = NotificationCompat.Builder(context, CH_STATUS)
             .setSmallIcon(R.drawable.ic_airbridge)
-            .setContentTitle("AirBridge transfer")
+            .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setShowWhen(false)
             .setContentIntent(openApp(context))
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(0, "Cancel transfer", cancel)

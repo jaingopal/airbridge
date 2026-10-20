@@ -97,6 +97,19 @@ struct MenuBarView: View {
             Button("Send files...") { pickAndSend() }
                 .disabled(!client.canOffer)
         }
+        
+        if client.peerHello {
+            Button("Send clipboard text to phone") {
+                if let text = NSPasteboard.general.string(forType: .string) {
+                    if let problem = client.sendClipboardText(text) {
+                        NSSound.beep()
+                        client.addLog(problem)
+                    }
+                } else {
+                    NSSound.beep()
+                }
+            }
+        }
 
         Button("Open AirBridge window") { openMainWindow() }
 

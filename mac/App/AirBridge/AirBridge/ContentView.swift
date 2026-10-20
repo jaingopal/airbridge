@@ -112,6 +112,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     static let writeUUID   = CBUUID(string: "FC77AB21-A670-445B-A584-5F7B4687145D")  // Control In
     static let notifyUUID  = CBUUID(string: "7A0783EE-0089-4B4D-889A-BBA43330B3E4")  // Control Out
     static let maxFiles = 10
+    static let maxClipBytes = 4000
     static let maxNameLength = 100
     static let maxFileSize: Int64 = 1 << 50
 
@@ -131,6 +132,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     @Published var incomingOffer: IncomingOffer?
     @Published var wifiBusy = false
     @Published var senderCode: String?          // [v2] code shown while WE are the sender
+    @Published var vpnWarning: String?          // shown in the offer panel when a VPN app is running
 
     // BLE Properties
     private var central: CBCentralManager!
@@ -904,6 +906,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         offeredURLs = urls
         session = Session(id: id, weAreSender: true, files: files, keys: keys)
         senderCode = keys.code
+        refreshVPNWarning()
         armTimeout(sessionID: id, seconds: GattClient.offerTimeout, weAreSender: true)
         let total = files.reduce(Int64(0)) { $0 + $1.size }
         addLog("TX OFFER: \(files.count) file(s), \(sizeText(total)), code \(keys.code). Waiting 30s...")
@@ -1048,6 +1051,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         case "reject":  handleReject(object)
         case "error":   handleError(object)
         case "hotspot": handleHotspot(object) // This triggers the Wi-Fi handoff
+        case "clip":    handleClip(object) 
         default: break
         }
     }
@@ -1117,6 +1121,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         session = Session(id: sid, weAreSender: false, files: files, keys: keys)
         armTimeout(sessionID: sid, seconds: GattClient.receiverExpiry, weAreSender: false)
         incomingOffer = IncomingOffer(id: sid, peerName: peerName, files: files, code: keys.code)
+        refreshVPNWarning()
         addLog("RX OFFER: \(files.count) file(s), code \(keys.code)")
     }
 
@@ -1267,6 +1272,8 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
                 return
             }
             
+            self.addLog("TUNNELS at join: \(self.tunnelInterfaces().joined(separator: " "))")
+            
             DispatchQueue.main.async { self.onPhoneWiFi = true }
 
             // Wi-Fi Direct sends the phone's address. The fallback hotspot does not: use the gateway.
@@ -1283,6 +1290,7 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             let monitor = Timer(timeInterval: 2, repeats: true) { [weak self] t in
                 guard let self = self, self.linkActive,
                       let i = CWWiFiClient.shared().interface() else { t.invalidate(); return }
+                self.addLog("TUNNELS: \(self.tunnelInterfaces().joined(separator: " "))")
                 self.addLog("LINK: \(i.transmitRate()) Mbit/s, rssi \(i.rssiValue()) dBm, ch \(i.wlanChannel()?.channelNumber ?? 0), \(i.wlanChannel()?.channelBand.rawValue ?? 0)")
             }
             RunLoop.main.add(monitor, forMode: .common)
@@ -1294,6 +1302,52 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
                 // Give the phone a moment to shut its network down, then go back to the normal Wi-Fi.
                 self.scheduleRestore()
             }
+        }
+    }
+    
+    // MARK: Clipboard text (over Bluetooth, sealed like the Wi-Fi details)
+
+    /// Returns nil on success, otherwise a short message for the user.
+    func sendClipboardText(_ text: String) -> String? {
+        guard ready, peerHello, let own = ownKey, let pub = peerPub else {
+            return "No phone is connected. Connect to your phone in AirBridge first."
+        }
+        let bytes = Data(text.utf8)
+        guard !bytes.isEmpty else { return "No text selected." }
+        guard bytes.count <= GattClient.maxClipBytes else {
+            return "That text is too long (limit \(GattClient.maxClipBytes) bytes)."
+        }
+        do {
+            let id = GattClient.newSessionID()
+            let keys = try AirBridgeCrypto.deriveSession(sessionId: id, own: own, peerPublic: pub, weAreMac: true)
+            let aad = try AirBridgeCrypto.hexToData(id) + Data("clip".utf8)
+            let sealed = try AirBridgeCrypto.sealMessage(key: keys.ctrlPhoneToMac, aad: aad, plaintext: bytes)
+            sendJSON(["t": "clip", "id": id, "sealed": sealed.base64EncodedString()])
+            addLog("TX clipboard text (\(bytes.count) bytes)")      // the text itself is never logged
+            NSSound(named: "Tink")?.play()
+            return nil
+        } catch {
+            return "Could not send: \(error)"
+        }
+    }
+
+    private func handleClip(_ object: [String: Any]) {
+        guard peerHello, let own = ownKey, let pub = peerPub,
+              let id = object["id"] as? String, isValidSessionID(id),
+              let b64 = object["sealed"] as? String, let sealed = Data(base64Encoded: b64) else { return }
+        do {
+            let keys = try AirBridgeCrypto.deriveSession(sessionId: id, own: own, peerPublic: pub, weAreMac: true)
+            let aad = try AirBridgeCrypto.hexToData(id) + Data("clip".utf8)
+            let plain = try AirBridgeCrypto.openMessage(key: keys.ctrlPhoneToMac, aad: aad, sealed: sealed)
+            guard let text = String(data: plain, encoding: .utf8), !text.isEmpty else { return }
+            DispatchQueue.main.async {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                NSSound(named: "Pop")?.play()
+            }
+            addLog("RX clipboard text (\(plain.count) bytes) copied")
+        } catch {
+            addLog("RX clipboard text could not be decrypted. Ignored.")
         }
     }
 
@@ -1333,6 +1387,49 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     func prepareToQuit() {
         transfer.cancel()
         if let p = connected { central.cancelPeripheralConnection(p) }
+    }
+    
+    /// Every utun interface with its address family, e.g. "utun4(v4,up)".
+    private func tunnelInterfaces() -> [String] {
+        var result: [String] = []
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return result }
+        defer { freeifaddrs(list) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            let ifa = entry.pointee
+            let name = String(cString: ifa.ifa_name)
+            if name.hasPrefix("utun"), let addr = ifa.ifa_addr {
+                let family: String
+                switch Int32(addr.pointee.sa_family) {
+                case AF_INET: family = "v4"
+                case AF_INET6: family = "v6"
+                default: family = "other"
+                }
+                let up = (ifa.ifa_flags & UInt32(IFF_UP)) != 0 ? ",up" : ""
+                result.append("\(name)(\(family)\(up))")
+            }
+            cursor = ifa.ifa_next
+        }
+        return result
+    }
+    
+    /// Checks for a running VPN app and sets the text the offer panel shows. Call when an offer starts.
+    func refreshVPNWarning() {
+        let apps = vpnAppsRunning()
+        vpnWarning = apps.isEmpty
+            ? nil
+            : "\(apps.joined(separator: ", ")) is running and may interrupt the transfer. Turn it off first."
+    }
+
+    /// Running apps whose name suggests a VPN, e.g. "Cloudflare WARP".
+    private func vpnAppsRunning() -> [String] {
+        NSWorkspace.shared.runningApplications
+            .compactMap { $0.localizedName }
+            .filter {
+                let n = $0.lowercased()
+                return n.contains("warp") || n.contains("cloudflare") || n.contains("vpn")
+            }
     }
 
     

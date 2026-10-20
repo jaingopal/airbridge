@@ -45,6 +45,7 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
         private val CODE_FILL = Color.parseColor("#12FFFFFF")
         private val WHITE_FILL = Color.parseColor("#F2F2F2")
         private val INK = Color.parseColor("#0E0E10")
+        private val AMBER = Color.parseColor("#F5A623")
 
         fun receiveIntent(context: Context, offer: AirBridgeEngine.PendingOffer): Intent =
             base(context, MODE_RECEIVE, offer.sessionId, offer.peerName, offer.files, offer.code)
@@ -167,12 +168,21 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
             LinearLayout.LayoutParams(match, wrap)
         )
 
+        val vpnOn = VpnCheck.active(this)
+
         root.addView(
             label(
                 if (isReceive) "Only accept if $peer shows the same code." else "Waiting for $peer to accept...",
                 13f, MUTED
-            ).apply { setPadding(dp(8), dp(16), dp(8), dp(24)) }
+            ).apply { setPadding(dp(8), dp(16), dp(8), if (vpnOn) dp(10) else dp(24)) }
         )
+
+        if (vpnOn) {
+            root.addView(
+                label("A VPN is running on this phone and may interrupt the transfer. Turn it off first.", 12f, AMBER)
+                    .apply { setPadding(dp(8), 0, dp(8), dp(22)) }
+            )
+        }
 
         // Buttons
         if (isReceive) {

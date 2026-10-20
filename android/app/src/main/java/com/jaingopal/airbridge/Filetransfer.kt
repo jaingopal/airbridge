@@ -377,8 +377,11 @@ class FileTransfer(
     }
 
     private fun readFrame(input: DataInputStream, coder: AirBridgeCrypto.FrameCoder): Pair<Int, ByteArray> {
+        val t0 = System.nanoTime()
         val lengthBytes = ByteArray(4)
         input.readFully(lengthBytes)
+        val waitedMs = (System.nanoTime() - t0) / 1_000_000
+        if (waitedMs > 1500) onLog("TCP: waited ${waitedMs} ms for the next frame")
         val length = ByteBuffer.wrap(lengthBytes).int
         if (length < MIN_FRAME || length > MAX_FRAME) throw TransferException("Bad frame length $length")
 

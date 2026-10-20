@@ -23,7 +23,15 @@ class ShareActivity : Activity() {
     }
 
     private fun handle(intent: Intent) {
-        FileSource.offer(this, sharedUris(intent))?.let { toast(it) }
+        val uris = sharedUris(intent)
+        if (uris.isEmpty()) {
+            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            if (!text.isNullOrEmpty()) {
+                toast(ClipSend.send(text))
+                return
+            }
+        }
+        FileSource.offer(this, uris)?.let { toast(it) }
     }
 
     private fun sharedUris(intent: Intent): List<Uri> {

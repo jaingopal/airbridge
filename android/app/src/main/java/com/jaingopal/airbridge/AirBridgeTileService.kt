@@ -27,6 +27,7 @@ class AirBridgeTileService : TileService() {
         /** Call from anywhere. Does nothing when the tile is not on screen (it is redrawn when it is). */
         fun refresh() {
             main.post { instance?.render() }
+            ClipboardTileService.refresh()
         }
     }
 

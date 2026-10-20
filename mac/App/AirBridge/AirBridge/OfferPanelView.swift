@@ -42,7 +42,7 @@ struct OfferPanelView: View {
             caption("\(offer.peerName) wants to send you")
             fileSummary(offer.files)
                 .padding(.top, 10)
-
+            vpnNote
             HStack(spacing: 10) {
                 Button("Decline") { client.respond(accept: false) }
                     .buttonStyle(.pill(.soft))
@@ -60,7 +60,7 @@ struct OfferPanelView: View {
             codeBox(offer.code).padding(.top, 14)
             hint("Only accept if \(offer.peerName) shows the same code.")
                 .padding(.top, 16)
-
+            vpnNote
             HStack(spacing: 10) {
                 Button("Decline") { codeStep = false; client.respond(accept: false) }
                     .buttonStyle(.pill(.soft))
@@ -78,6 +78,7 @@ struct OfferPanelView: View {
             codeBox(code).padding(.top, 14)
             hint("Waiting for \(client.connectedName ?? "the phone") to accept...")
                 .padding(.top, 16)
+            vpnNote
             ProgressView().controlSize(.small).padding(.top, 14)
             Button("Cancel") { client.cancelOffer() }
                 .buttonStyle(.pill(.soft))
@@ -101,6 +102,17 @@ struct OfferPanelView: View {
             .foregroundStyle(Theme.muted)
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
+    }
+    
+    @ViewBuilder private var vpnNote: some View {
+        if let warning = client.vpnWarning {
+            Text(warning)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.amber)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 14)
+        }
     }
 
     private func fileSummary(_ files: [OfferFile]) -> some View {

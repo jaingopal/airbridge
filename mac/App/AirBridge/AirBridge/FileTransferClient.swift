@@ -264,6 +264,7 @@ final class FileTransferClient {
             throw TransferError(message: "Bad port \(port)")
         }
         let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .wifi
         if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
             tcp.connectionTimeout = 10

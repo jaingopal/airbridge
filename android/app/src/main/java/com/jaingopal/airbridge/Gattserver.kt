@@ -58,7 +58,8 @@ class GattServer(
     private val onLinkCancelled: (sessionId: String) -> Unit,
     private val onPeerState: (connected: Boolean, name: String?) -> Unit,
     private val onPairRequest: (address: String, name: String) -> Unit,
-    private val onPairEnded: () -> Unit
+    private val onPairEnded: () -> Unit,
+    private val onClipboardText: (peerName: String, text: String) -> Unit
 ) {
     companion object {
         // Must match PROTOCOL.md and the Mac app exactly.
@@ -72,6 +73,8 @@ class GattServer(
         const val FORCE_SMALL_CHUNKS = false
 
         const val MAX_MESSAGE = 8192
+        
+        const val MAX_CLIP_BYTES = 4000
 
         // PROTOCOL.md section 10: the sender gives up after 30 s without an answer.
         const val OFFER_TIMEOUT_MS = 30_000L
@@ -429,6 +432,7 @@ class GattServer(
             "accept" -> onAccept(conn, json)
             "reject" -> onReject(conn, json)
             "error" -> onError(conn, json)
+            "clip" -> onClip(conn, json)
             else -> onLog("RX unknown message: $text")
         }
     }
@@ -783,6 +787,52 @@ class GattServer(
     }
 
     // ---------------------------------------------------------------- timeouts
+
+    /** The Mac sent clipboard text. Only accepted from a Mac that was trusted (gotHello). */
+    private fun onClip(conn: Conn, json: JSONObject) {
+        val peerPub: ByteArray
+        synchronized(conn) {
+            if (!conn.gotHello) return
+            peerPub = conn.peerPub ?: return
+        }
+        val id = json.optString("id")
+        if (!SESSION_ID_REGEX.matches(id)) return
+        try {
+            val sealed = Base64.decode(json.optString("sealed"), Base64.DEFAULT)
+            val keys = AirBridgeCrypto.deriveSession(id, conn.ownKey, peerPub, weAreMac = false)
+            val aad = AirBridgeCrypto.hexToBytes(id) + "clip".toByteArray(Charsets.US_ASCII)
+            val plain = AirBridgeCrypto.openMessage(keys.ctrlPhoneToMac, aad, sealed)
+            val text = String(plain, Charsets.UTF_8)
+            if (text.isNotEmpty()) onClipboardText(conn.peerName, text)
+        } catch (e: Exception) {
+            onLog("RX clipboard text could not be decrypted. Ignored.")
+        }
+    }
+
+    /** Sends text to the connected Mac. Returns null on success, otherwise a message for the user. */
+    fun sendClip(text: String): String? {
+        val conn = synchronized(conns) { conns.values.firstOrNull { it.subscribed && it.gotHello } }
+            ?: return "No Mac is connected"
+        val peerPub = conn.peerPub ?: return "No Mac is connected"
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.isEmpty()) return "Nothing to send"
+        if (bytes.size > MAX_CLIP_BYTES) return "Text is too long (limit $MAX_CLIP_BYTES bytes)"
+        return try {
+            val id = newSessionId()
+            val keys = AirBridgeCrypto.deriveSession(id, conn.ownKey, peerPub, weAreMac = false)
+            val aad = AirBridgeCrypto.hexToBytes(id) + "clip".toByteArray(Charsets.US_ASCII)
+            val sealed = AirBridgeCrypto.sealMessage(keys.ctrlPhoneToMac, aad, bytes)
+            sendJson(
+                conn,
+                JSONObject().put("t", "clip").put("id", id)
+                    .put("sealed", Base64.encodeToString(sealed, Base64.NO_WRAP))
+            )
+            onLog("TX clipboard text (${bytes.size} bytes) to ${conn.peerName}")
+            null
+        } catch (e: Exception) {
+            "Could not send: ${e.message}"
+        }
+    }
 
     /** Call with the connection lock held. */
     private fun armTimeout(conn: Conn, sessionId: String, millis: Long, weAreSender: Boolean) {

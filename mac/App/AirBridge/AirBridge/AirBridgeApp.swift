@@ -38,6 +38,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var offerPanel: OfferPanelController?
     private var statusBar: StatusBarController?
     private var mainWindow: MainWindowController?
+    
+    /// Called by the macOS Services menu (see NSServices in Info.plist).
+    @objc func sendSelectedText(_ pboard: NSPasteboard, userData: String,
+                                error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        guard let text = pboard.string(forType: .string) else {
+            error.pointee = "No text selected." as NSString
+            return
+        }
+        if let problem = GattClient.shared.sendClipboardText(text) {
+            error.pointee = problem as NSString        // macOS shows this as an alert
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -78,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: FinderBridge.sendNotification, object: nil,
             suspensionBehavior: .deliverImmediately
         )
+        NSApp.servicesProvider = self
     }
 
     @objc private func finderQuery(_ note: Notification) {

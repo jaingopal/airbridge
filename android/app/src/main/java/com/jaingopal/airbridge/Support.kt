@@ -22,6 +22,27 @@ import org.json.JSONObject
 import android.graphics.Bitmap
 import android.graphics.Canvas 
 import android.graphics.Paint
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+
+/** Sends text to the Mac's clipboard. Returns the message to show the user. */
+object ClipSend {
+    fun send(text: String): String {
+        val engine = AirBridgeEngine.current ?: return "AirBridge is off. Turn it on first."
+        return engine.sendClipboard(text) ?: "Sent to the Mac's clipboard"
+    }
+}
+
+/** Detects whether the phone currently has a VPN running. */
+object VpnCheck {
+    fun active(context: Context): Boolean = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    } catch (_: Exception) {
+        false
+    }
+}
 
 object Limits {
     const val MAX_FILES = 10

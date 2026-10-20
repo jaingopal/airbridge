@@ -16,6 +16,10 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import android.text.format.Formatter
+import android.os.PowerManager
+import android.content.ClipData
+import android.content.ClipboardManager
 
 /**
  * Everything that used to live in MainActivity: the GATT server, advertising, the hotspot and the
@@ -90,6 +94,9 @@ class AirBridgeEngine private constructor(private val app: Context) {
     private var pendingOffer: PendingOffer? = null           // phone is receiver, waiting for the user
     private var outgoing: Outgoing? = null                   // phone is sender
     private var progressPercent = -1
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var progressDetail = ""                 // "120 MB of 450 MB · 18 MB/s", for the notification
     private var lastNotificationUpdate = 0L
 
     // ------------------------------------------------------------------ the parts
@@ -111,7 +118,8 @@ class AirBridgeEngine private constructor(private val app: Context) {
         onLinkCancelled = { sessionId -> main.post { cancelLinkFromMac(sessionId) } },
         onPeerState = { connected, name -> main.post { onPeerState(connected, name) } },
         onPairRequest = { address, name -> main.post { Notifications.showPairRequest(app, address, name) } },
-        onPairEnded = { main.post { Notifications.cancelPair(app) } }
+        onPairEnded = { main.post { Notifications.cancelPair(app) } },
+        onClipboardText = { name, text -> main.post { onClipboardReceived(name, text) } }
     )
 
     private val fileTransfer = FileTransfer(
@@ -122,6 +130,48 @@ class AirBridgeEngine private constructor(private val app: Context) {
     )
 
     private fun log(message: String) = AirBridgeLog.add(message)
+
+    /** Keeps the CPU and the Wi-Fi radio awake while a transfer runs. */
+    @Suppress("DEPRECATION")
+    private fun acquireLocks() {
+        releaseLocks()
+        try {
+            val pm = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "airbridge:transfer").apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L)                 // safety timeout: 1 hour
+            }
+            val wm = app.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q)
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm.createWifiLock(mode, "airbridge:transfer").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            log("Wake lock and Wi-Fi lock held for the transfer")
+        } catch (e: Exception) {
+            log("Could not take the locks: ${e.message}")
+        }
+    }
+
+    private fun releaseLocks() {
+        try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
+        try { wifiLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
+        wakeLock = null
+        wifiLock = null
+    }
+
+    fun sendClipboard(text: String): String? {
+        if (!wanted) return "AirBridge is off"
+        return gattServer.sendClip(text)
+    }
+
+    private fun onClipboardReceived(name: String, text: String) {
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("AirBridge", text))
+        log("Clipboard text received from $name (${text.length} characters)")
+        Notifications.showResult(app, "Copied from $name", "The text is on your clipboard.")
+    }
 
     // ------------------------------------------------------------------ on / off
 
@@ -170,6 +220,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         val sessionId = activeSessionId
         log("AirBridge turned off (active link: ${sessionId ?: "none"})")
         activeSessionId = null
+        releaseLocks() 
         pendingOffer?.let { closeOfferUi(it.sessionId) }
         closeOutgoing()
         progressPercent = -1
@@ -234,8 +285,9 @@ class AirBridgeEngine private constructor(private val app: Context) {
         if (!wanted) return
         val manager = app.getSystemService(NotificationManager::class.java)
         if (activeSessionId != null) {
-            val text = if (progressPercent >= 0) "Transferring... $progressPercent%" else "Transferring..."
-            manager.notify(Notifications.ID_TRANSFER, Notifications.transfer(app, text, progressPercent))
+            val title = if (progressPercent >= 0) "Transferring · $progressPercent%" else "Transferring..."
+            val detail = if (progressPercent >= 0) progressDetail else "Setting up the connection..."
+            manager.notify(Notifications.ID_TRANSFER, Notifications.transfer(app, title, detail, progressPercent))
         } else {
             Notifications.cancelTransfer(app)    // transfer ended: remove the progress notification
         }
@@ -248,6 +300,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
             log("You cancelled the transfer")
             gattServer.sendCancelled(sessionId)         // tell the Mac over Bluetooth
             activeSessionId = null
+            releaseLocks() 
             closeOutgoing()
             progressPercent = -1
             publishProgress("")
@@ -438,6 +491,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         if (hotspot.isActive) hotspot.stop()
 
         activeSessionId = sessionId
+        acquireLocks()
         publishProgress("Setting up the connection...")
         updateNotification()
 
@@ -475,6 +529,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
 
     /** Tells the Mac the link failed and forgets the session keys. */
     private fun failLink(sessionId: String, message: String) {
+        releaseLocks() 
         gattServer.sendLinkError(sessionId, message)
         gattServer.finishLink(sessionId)
         if (activeSessionId == sessionId) activeSessionId = null
@@ -490,6 +545,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         log("The Mac cancelled the transfer")
         val who = peerName ?: "The Mac"
         activeSessionId = null
+        releaseLocks() 
         closeOutgoing()
         progressPercent = -1
         publishProgress("")
@@ -507,9 +563,12 @@ class AirBridgeEngine private constructor(private val app: Context) {
             Locale.US, "%d%%   %.1f / %.1f MB   %.1f MB/s (%.0f Mbit/s)",
             percent, done / 1e6, total / 1e6, bytesPerSecond / 1e6, bytesPerSecond * 8 / 1e6
         )
+        val detail = "${Formatter.formatFileSize(app, done)} of ${Formatter.formatFileSize(app, total)}" +
+            " · ${Formatter.formatFileSize(app, bytesPerSecond.toLong())}/s"
         main.post {
             if (activeSessionId == null) return@post
             progressPercent = percent
+            progressDetail = detail
             publishProgress(text)
             val now = SystemClock.elapsedRealtime()
             if (now - lastNotificationUpdate > 1000) {
@@ -520,6 +579,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
     }
 
     private fun onTransferFinished(success: Boolean, message: String) {
+        releaseLocks() 
         log((if (success) "TRANSFER OK: " else "TRANSFER FAILED: ") + message)
         hotspot.stop()                          // the Mac can now go back to its own Wi-Fi
         activeSessionId?.let { gattServer.finishLink(it) }
