@@ -56,7 +56,9 @@ class GattServer(
         keys: AirBridgeCrypto.SessionKeys
     ) -> Unit,
     private val onLinkCancelled: (sessionId: String) -> Unit,
-    private val onPeerState: (connected: Boolean, name: String?) -> Unit
+    private val onPeerState: (connected: Boolean, name: String?) -> Unit,
+    private val onPairRequest: (address: String, name: String) -> Unit,
+    private val onPairEnded: () -> Unit
 ) {
     companion object {
         // Must match PROTOCOL.md and the Mac app exactly.
@@ -75,6 +77,8 @@ class GattServer(
         const val OFFER_TIMEOUT_MS = 30_000L
         // Safety net for the receiver, in case the sender's cancel message never arrives.
         const val RECEIVER_EXPIRY_MS = 45_000L
+
+        const val PAIR_TIMEOUT_MS = 15_000L
 
         private val SESSION_ID_REGEX = Regex("^[0-9a-f]{32}$")
     }
@@ -156,6 +160,10 @@ class GattServer(
         var linkSessionId: String? = null
         /** [NEW v2] The keys of that session (needed to seal the hotspot message). */
         var linkKeys: AirBridgeCrypto.SessionKeys? = null
+
+        var peerDeviceId: String? = null
+        var pairing = false
+        var pairTimeout: Runnable? = null
     }
 
     private val conns = HashMap<String, Conn>()   // key = device address
@@ -165,10 +173,12 @@ class GattServer(
 
     /** Tells the service whether any Mac is connected, and the name of the first one that said hello. */
     private fun reportPeers() {
-        val all = synchronized(conns) { conns.values.toList() }
-        val named = all.firstOrNull { it.gotHello }
-        onPeerState(all.isNotEmpty(), named?.peerName)
+        val named = synchronized(conns) { conns.values.firstOrNull { it.gotHello } }
+        onPeerState(named != null, named?.peerName)
     }
+
+    fun connectedDeviceId(): String? =
+        synchronized(conns) { conns.values.firstOrNull { it.gotHello }?.peerDeviceId }
 
     // ---------------------------------------------------------------- server
 
@@ -247,6 +257,7 @@ class GattServer(
                 val hadSession = c.session != null
                 c.session = null
                 c.timeout = null
+                if (c.pairing) { c.pairing = false; c.pairTimeout = null; onPairEnded() }
                 c.linkKeys = null
                 c.linkSessionId = null
                 if (hadSession) onOfferCancelled()
@@ -270,26 +281,27 @@ class GattServer(
 
 
     /** Call when Bluetooth was switched off. Connections are gone and the server object is dead. */
-fun handleBluetoothOff() {
-    if (server == null && synchronized(conns) { conns.isEmpty() }) return   // already handled
-    stopping = false
-    handler.removeCallbacksAndMessages(null)
-    val all = synchronized(conns) { conns.values.toList().also { conns.clear() } }
-    all.forEach { c ->
-        synchronized(c) {
-            val session = c.session
-            c.session = null
-            c.timeout = null
-            c.linkKeys = null
-            c.linkSessionId = null
-            if (session != null) onOfferCancelled()
+    fun handleBluetoothOff() {
+        if (server == null && synchronized(conns) { conns.isEmpty() }) return   // already handled
+        stopping = false
+        handler.removeCallbacksAndMessages(null)
+        val all = synchronized(conns) { conns.values.toList().also { conns.clear() } }
+        all.forEach { c ->
+            synchronized(c) {
+                val session = c.session
+                c.session = null
+                c.timeout = null
+                if (c.pairing) { c.pairing = false; c.pairTimeout = null; onPairEnded() }
+                c.linkKeys = null
+                c.linkSessionId = null
+                if (session != null) onOfferCancelled()
+            }
         }
+        try { server?.close() } catch (_: Exception) {}
+        server = null          // so start() builds a fresh server when Bluetooth is back
+        notifyChar = null
+        onLog("Bluetooth turned off: all connections lost")
     }
-    try { server?.close() } catch (_: Exception) {}
-    server = null          // so start() builds a fresh server when Bluetooth is back
-    notifyChar = null
-    onLog("Bluetooth turned off: all connections lost")
-}
 
     /** Drops a BLE connection after a short delay, so a just-sent error can still reach the Mac. */
     @SuppressLint("MissingPermission")
@@ -298,6 +310,17 @@ fun handleBluetoothOff() {
             try { server?.cancelConnection(conn.device) } catch (_: Exception) {}
         }, 500)
     }
+
+    fun disconnectAll() {
+        val all = synchronized(conns) { conns.values.toList() }
+        all.forEach { c ->
+            synchronized(c) { if (c.subscribed) sendError(c, "", "GOODBYE", "The phone disconnected") }
+            dropConnection(c)          // drops after 500 ms so the goodbye can go out
+        }
+    }
+
+    fun pairingName(address: String): String? =
+        synchronized(conns) { conns[address]?.takeIf { it.pairing }?.peerName }
 
     // ---------------------------------------------------------------- callbacks
 
@@ -324,6 +347,12 @@ fun handleBluetoothOff() {
                             val s = gone.session
                             cancelTimeout(gone)
                             gone.session = null
+                            if (gone.pairing) {                                   // NEW
+                                gone.pairing = false
+                                gone.pairTimeout?.let { handler.removeCallbacks(it) }
+                                gone.pairTimeout = null
+                                onPairEnded()
+                            }
                             val link = gone.linkSessionId
                             if (link != null) onLog("Bluetooth lost while link $link is active (a running transfer continues over Wi-Fi)")
                             gone.linkSessionId = null
@@ -420,32 +449,74 @@ fun handleBluetoothOff() {
             return
         }
 
+        val deviceId = json.optString("device_id", "")
+        if (deviceId.isEmpty()) {
+            sendError(conn, "", "BAD_STATE", "Missing device_id")
+            dropConnection(conn)
+            return
+        }
         synchronized(conn) {
-            // 3. The peer's key is fixed for the whole connection (section 9.2).
             val existing = conn.peerPub
             if (existing != null) {
                 if (!existing.contentEquals(pub)) {
                     onLog("RX HELLO with a DIFFERENT key on the same connection. Dropping.")
                     sendError(conn, "", "BAD_STATE", "Public key changed")
                     dropConnection(conn)
-                } else {
-                    onLog("RX duplicate HELLO ignored")
                 }
-                return
+                return          // duplicate HELLO: ignore
             }
             conn.peerPub = pub
             conn.peerName = json.optString("name", "Mac")
+            conn.peerDeviceId = deviceId
+        }
+        onLog("RX HELLO from ${conn.peerName} ($deviceId)")
+        if (KnownMacs.contains(context, deviceId)) trust(conn) else startPairing(conn)
+
+    }
+
+    private fun trust(conn: Conn) {
+        synchronized(conn) {
+            conn.peerDeviceId?.let { KnownMacs.add(context, it, conn.peerName) }   // also refreshes the name
+            conn.pairing = false
             conn.gotHello = true
         }
-
         reportPeers()
+        sendHello(conn)
+    }
 
-        onLog(
-            "RX HELLO from ${conn.peerName} (${json.optString("platform")}), " +
-                "device_id=${json.optString("device_id")}, pub=${Base64.encodeToString(pub, Base64.NO_WRAP).take(16)}..., " +
-                "$size bytes in $chunkCount chunk(s)"
-        )
-        sendHello(conn)       // the Mac spoke first, so we answer
+    private fun startPairing(conn: Conn) {
+        synchronized(conn) {
+            conn.pairing = true
+            val r = Runnable { declinePairing(conn, "timeout") }
+            conn.pairTimeout = r
+            handler.postDelayed(r, PAIR_TIMEOUT_MS)
+        }
+        onLog("Unknown Mac ${conn.peerName}: waiting for you to accept")
+        onPairRequest(conn.device.address, conn.peerName)
+    }
+
+    private fun declinePairing(conn: Conn, reason: String) {
+        synchronized(conn) {
+            if (!conn.pairing) return
+            conn.pairing = false
+            conn.pairTimeout?.let { handler.removeCallbacks(it) }
+            conn.pairTimeout = null
+        }
+        sendJson(conn, JSONObject().put("t", "reject").put("session_id", "").put("reason", "pair_$reason"))
+        dropConnection(conn)
+        onPairEnded()
+    }
+
+    fun respondPair(address: String, accept: Boolean) {
+        val conn = synchronized(conns) { conns[address] } ?: return
+        if (!accept) { declinePairing(conn, "declined"); return }
+        synchronized(conn) {
+            if (!conn.pairing) return
+            conn.pairTimeout?.let { handler.removeCallbacks(it) }
+            conn.pairTimeout = null
+        }
+        trust(conn)
+        onPairEnded()
     }
 
     /** The Mac offers us a file. */

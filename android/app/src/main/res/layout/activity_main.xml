@@ -70,14 +70,45 @@
 
     
 
-    <Button
-        android:id="@+id/btnSend"
-        style="@style/AbButton.Secondary"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="16dp"
-        android:enabled="false"
-        android:text="Send a file to the Mac" />
+        <Button
+            android:id="@+id/btnSend"
+            style="@style/AbButton.Secondary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:enabled="false"
+            android:text="Send a file to the Mac" />
+
+
+        <LinearLayout
+            android:id="@+id/savedMacsSection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:layout_marginTop="16dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="SAVED MACS"
+                android:textColor="@color/ab_muted"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:letterSpacing="0.1"
+                android:paddingBottom="6dp" />
+
+            <LinearLayout
+                android:id="@+id/savedMacsList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card"
+                android:paddingStart="16dp"
+                android:paddingEnd="12dp"
+                android:paddingTop="6dp"
+                android:paddingBottom="6dp" />
+        </LinearLayout>
         
 
     <!-- Progress card: visible from the moment the link starts being set up -->

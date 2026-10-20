@@ -67,6 +67,7 @@ struct MenuBarView: View {
 
     private var statusLine: String {
         if let name = client.connectedName {
+            if !client.peerHello { return "Waiting for \(name) to accept..." }
             return client.linkActive ? "Transferring with \(name)" : "Connected to \(name). Click its name to disconnect."
         }
         if client.connectingID != nil { return "Connecting..." }
@@ -74,7 +75,7 @@ struct MenuBarView: View {
         if client.stateText != "Bluetooth: on" { return client.stateText }
         return "Looking for phones..."
     }
-
+    
     private var transferSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             if client.progressText.isEmpty {
@@ -144,7 +145,7 @@ struct MenuBarView: View {
 
 // MARK: - One phone in the list
 
-private struct DeviceRow: View {
+struct DeviceRow: View {
     let device: Phone
     @ObservedObject var client: GattClient
     @State private var hovering = false
@@ -167,6 +168,8 @@ private struct DeviceRow: View {
                 if isConnected {
                     if hovering {
                         Text("Disconnect").font(.caption)
+                    } else if !client.peerHello {
+                        ProgressView().controlSize(.small)       // waiting for the phone to accept
                     } else {
                         Image(systemName: "checkmark")
                     }

@@ -187,6 +187,8 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     private var pendingConnectID: UUID?
     private var connectTimeoutItem: DispatchWorkItem?
+    
+    private var helloTimeout: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -813,6 +815,8 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         writing = false
         reassembler.reset()
         cancelTimeout()
+        helloTimeout?.cancel()
+        helloTimeout = nil
         session = nil
         incomingOffer = nil
         senderCode = nil
@@ -847,6 +851,14 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         addLog("Subscribed. Sending HELLO.")
         ready = true
         sendHello()
+        helloTimeout?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.connected != nil, !self.peerHello else { return }
+            self.addLog("No answer to HELLO within 17 s. Disconnecting.")
+            self.cancelEverything(notifyPhone: false)
+        }
+        helloTimeout = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 17, execute: item)
         startHeartbeat()
     }
 
@@ -1067,6 +1079,8 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         peerName = name
         peerPub = pub
         peerHello = true
+        helloTimeout?.cancel()
+        helloTimeout = nil
         addLog("RX HELLO from \(name)")
     }
 
@@ -1148,6 +1162,12 @@ final class GattClient: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     }
 
     private func handleReject(_ object: [String: Any]) {
+        if !peerHello {
+            addLog("The phone declined the connection")
+            NSSound.beep()
+            cancelEverything(notifyPhone: false)
+            return
+        }
         cancelTimeout()
         session = nil
         incomingOffer = nil
@@ -1371,7 +1391,7 @@ struct ContentView: View {
 
     private var statusTitle: String {
         if client.linkActive { return "Transferring" }
-        if client.connectedName != nil { return "Connected" }
+        if client.connectedName != nil { return client.peerHello ? "Connected" : "Waiting for the phone to accept..." }
         if client.connectingID != nil { return "Connecting..." }
         return client.isScanning ? "Looking for phones..." : "Scanning is off"
     }
@@ -1465,33 +1485,10 @@ struct ContentView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(Theme.muted)
             } else {
-                ForEach(client.menuDevices) { phone in deviceRow(phone) }
+                ForEach(client.menuDevices) { phone in DeviceRow(device: phone, client: client) }
             }
         }
         .card()
-    }
-
-    private func deviceRow(_ phone: Phone) -> some View {
-        let isConnected = phone.id == client.connectedID
-        return HStack(spacing: 10) {
-            Image(systemName: "iphone").foregroundStyle(isConnected ? Theme.green : Theme.muted)
-            Text(phone.name)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Theme.text)
-                .lineLimit(1)
-            Text(String(phone.id.uuidString.prefix(8)))
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(Theme.muted)
-            Spacer()
-            if phone.rssi != 0 {
-                Text("\(phone.rssi) dBm").font(.system(size: 12)).foregroundStyle(Theme.muted)
-            }
-            Button(isConnected ? "Disconnect" : "Connect") {
-                if isConnected { client.disconnect() } else { client.connect(phone.id) }
-            }
-            .buttonStyle(.pill(isConnected ? .danger : .secondary, compact: true))
-            .disabled(client.linkActive)
-        }
     }
 
     // ---------------------------------------------------------------- debug log

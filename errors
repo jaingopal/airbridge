@@ -1,10 +1,1 @@
-1. this is correct right    @ViewBuilder private var sendSection: some View {
-        if client.connectedID != nil {
-            Button("Send files to \(client.connectedName ?? "the phone")") {
-                let urls = pickFiles()
-                if !urls.isEmpty { client.offerFiles(urls) }
-            }
-            .buttonStyle(.pill(.secondary))
-            .disabled(!client.canOffer)
-        }
-    }??
+Delete the now unused shortcutName field.

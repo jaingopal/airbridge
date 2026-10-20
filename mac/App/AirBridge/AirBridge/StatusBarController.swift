@@ -43,6 +43,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _, _ in self?.updateIcon() }
             .store(in: &cancellables)
+        
+        client.$peerHello
+            .combineLatest(client.$connectingID)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _, _ in self?.updateIcon() }
+            .store(in: &cancellables)
 
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
@@ -56,9 +62,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         removeClickMonitors()
+        stopSpinning()
     }
 
     private func updateIcon() {
+        if isWaiting { startSpinning(); return }
+        stopSpinning()
         let name: String
         if client.linkActive {
             name = "arrow.left.arrow.right.circle.fill"
@@ -134,6 +143,43 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         removeClickMonitors()
         // previousApp is consumed in togglePopover; drop it for other close paths
         if !popover.isShown { DispatchQueue.main.async { [weak self] in self?.previousApp = nil } }
+    }
+    
+    private var spinTimer: Timer?
+    private var spinAngle: CGFloat = 0
+
+    /// Connecting, or connected but the phone has not accepted yet.
+    private var isWaiting: Bool {
+        client.connectingID != nil || (client.connectedID != nil && !client.peerHello)
+    }
+
+    private func startSpinning() {
+        guard spinTimer == nil else { return }
+        let t = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.spinAngle = (self.spinAngle - 30).truncatingRemainder(dividingBy: 360)
+            self.statusItem.button?.image = self.rotatedSymbol("arrow.triangle.2.circlepath", angle: self.spinAngle)
+        }
+        RunLoop.main.add(t, forMode: .common)
+        spinTimer = t
+        t.fire()
+    }
+
+    private func stopSpinning() { spinTimer?.invalidate(); spinTimer = nil }
+
+    private func rotatedSymbol(_ name: String, angle: CGFloat) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: "AirBridge") else { return nil }
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+            let t = NSAffineTransform()
+            t.translateX(by: rect.midX, yBy: rect.midY)
+            t.rotate(byDegrees: angle)
+            t.translateX(by: -rect.midX, yBy: -rect.midY)
+            t.concat()
+            base.draw(in: rect.insetBy(dx: 1, dy: 1))
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 }
 

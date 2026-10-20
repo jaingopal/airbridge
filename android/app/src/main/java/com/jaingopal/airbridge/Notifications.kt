@@ -24,6 +24,50 @@ object Notifications {
     private const val ID_OFFER = 1002
     private const val ID_RESULT = 1003
     const val ID_TRANSFER = 1004
+    private const val ID_PAIR = 1005
+
+
+    fun showPairRequest(context: Context, address: String, name: String) {
+        fun broadcast(code: Int, action: String) = PendingIntent.getBroadcast(
+            context, code,
+            Intent(context, OfferActionReceiver::class.java).setAction(action)
+                .putExtra(OfferActionReceiver.EXTRA_ADDRESS, address),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val accept = broadcast(30, OfferActionReceiver.ACTION_PAIR_ACCEPT)
+        val decline = broadcast(31, OfferActionReceiver.ACTION_PAIR_DECLINE)
+        val dismissed = broadcast(32, OfferActionReceiver.ACTION_PAIR_DISMISSED)
+
+        val title = "$name wants to connect"
+        val detail = "Allow this Mac to connect to your phone?"
+        val view = RemoteViews(context.packageName, R.layout.notification_offer).apply {
+            setTextViewText(R.id.offerTitle, title)
+            setTextViewText(R.id.offerText, detail)
+            setOnClickPendingIntent(R.id.offerAccept, accept)
+            setOnClickPendingIntent(R.id.offerDecline, decline)
+        }
+        val n = NotificationCompat.Builder(context, CH_OFFER)
+            .setSmallIcon(R.drawable.ic_airbridge)
+            .setContentTitle(title)
+            .setContentText(detail)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            .setCustomContentView(view)
+            .setCustomBigContentView(view)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(false)
+            .setDeleteIntent(dismissed)          // swiped away: bring it back
+            .setTimeoutAfter(15_000)
+            .build()
+        context.getSystemService(NotificationManager::class.java).notify(ID_PAIR, n)
+    }
+
+    fun cancelPair(context: Context) {
+        context.getSystemService(NotificationManager::class.java).cancel(ID_PAIR)
+    }
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -200,14 +244,21 @@ class OfferActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_DECLINE = "com.jaingopal.airbridge.action.DECLINE"
         const val ACTION_DISMISSED = "com.jaingopal.airbridge.action.OFFER_DISMISSED"
+        const val ACTION_PAIR_ACCEPT = "com.jaingopal.airbridge.action.PAIR_ACCEPT"
+        const val ACTION_PAIR_DECLINE = "com.jaingopal.airbridge.action.PAIR_DECLINE"
+        const val ACTION_PAIR_DISMISSED = "com.jaingopal.airbridge.action.PAIR_DISMISSED"
         const val EXTRA_SESSION = "session"
+        const val EXTRA_ADDRESS = "address"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        val sessionId = intent.getStringExtra(EXTRA_SESSION) ?: return
+        val engine = AirBridgeEngine.current ?: return
         when (intent.action) {
-            ACTION_DECLINE -> AirBridgeEngine.current?.respond(sessionId, false)
-            ACTION_DISMISSED -> AirBridgeEngine.current?.restoreOfferNotification(sessionId)  // swiped away: bring it back
+            ACTION_PAIR_ACCEPT -> intent.getStringExtra(EXTRA_ADDRESS)?.let { engine.respondPair(it, true) }
+            ACTION_PAIR_DECLINE -> intent.getStringExtra(EXTRA_ADDRESS)?.let { engine.respondPair(it, false) }
+            ACTION_DECLINE -> intent.getStringExtra(EXTRA_SESSION)?.let { engine.respond(it, false) }
+            ACTION_DISMISSED -> intent.getStringExtra(EXTRA_SESSION)?.let { engine.restoreOfferNotification(it) }
+            ACTION_PAIR_DISMISSED -> intent.getStringExtra(EXTRA_ADDRESS)?.let { engine.restorePair(it) }
         }
     }
 }

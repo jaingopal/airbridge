@@ -18,6 +18,10 @@ import android.content.Intent
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
+import org.json.JSONObject
+import android.graphics.Bitmap
+import android.graphics.Canvas 
+import android.graphics.Paint
 
 object Limits {
     const val MAX_FILES = 10
@@ -188,25 +192,65 @@ object FileSource {
     }
 }
 
-/** The connected Mac as a Direct Share target. */
+/** Long-press menu of the app icon, and the Direct Share target. One entry per saved Mac. */
 object ShareTargets {
-    private const val ID = "airbridge_mac"
     private const val CATEGORY = "com.jaingopal.airbridge.category.SHARE_MAC"
+    private const val BLUE = 0xFF4C8DFF.toInt()
+    private const val GREY = 0xFF6B7280.toInt()
 
-    fun publish(context: Context, macName: String) {
+    /** Call whenever the connection or the saved list changes. Connected Mac first, in blue. */
+    fun sync(context: Context, connectedId: String?) {
         try {
-            val shortcut = ShortcutInfoCompat.Builder(context, ID)
-                .setShortLabel(macName)
-                .setLongLived(true)
-                .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_launcher))
-                .setCategories(setOf(CATEGORY))
-                .setIntent(Intent(context, MainActivity::class.java).setAction(Intent.ACTION_VIEW))
-                .build()
-            ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+            val macs = KnownMacs.all(context).toList().sortedByDescending { it.first == connectedId }
+            val max = ShortcutManagerCompat.getMaxShortcutCountPerActivity(context)
+            val list = ArrayList<ShortcutInfoCompat>()
+            macs.take(max).forEachIndexed { i, (id, name) ->
+                val connected = id == connectedId
+                val shortcut = ShortcutInfoCompat.Builder(context, "mac_$id")
+                    .setShortLabel(name)
+                    .setLongLabel(if (connected) "$name (connected)" else name)
+                    .setIcon(IconCompat.createWithBitmap(icon(context, if (connected) BLUE else GREY)))
+                    .setRank(i)
+                    .setLongLived(true)
+                    .setCategories(setOf(CATEGORY))
+                    .setIntent(
+                        Intent(context, ShortcutActivity::class.java)
+                            .setAction(Intent.ACTION_VIEW)
+                            .putExtra(ShortcutActivity.EXTRA_ID, id)
+                    )
+                    .build()
+                list.add(shortcut)
+            }
+            ShortcutManagerCompat.setDynamicShortcuts(context, list)
         } catch (_: Exception) {}
     }
 
-    fun remove(context: Context) {
-        try { ShortcutManagerCompat.removeDynamicShortcuts(context, listOf(ID)) } catch (_: Exception) {}
+    private fun icon(context: Context, color: Int): Bitmap {
+        val size = 108
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color })
+        ContextCompat.getDrawable(context, R.drawable.ic_airbridge)?.let {
+            it.setBounds(26, 26, size - 26, size - 26)
+            it.draw(canvas)
+        }
+        return bitmap
+    }
+}
+
+object KnownMacs {
+    private const val KEY = "known_macs"
+    private fun prefs(c: Context) = c.getSharedPreferences("airbridge", Context.MODE_PRIVATE)
+
+    @Synchronized fun all(c: Context): Map<String, String> {
+        val o = try { JSONObject(prefs(c).getString(KEY, "{}")!!) } catch (_: Exception) { JSONObject() }
+        return o.keys().asSequence().associateWith { o.optString(it, "Mac") }
+    }
+    fun contains(c: Context, id: String) = all(c).containsKey(id)
+    @Synchronized fun add(c: Context, id: String, name: String) {
+        prefs(c).edit().putString(KEY, JSONObject(all(c) + (id to name)).toString()).apply()
+    }
+    @Synchronized fun remove(c: Context, id: String) {
+        prefs(c).edit().putString(KEY, JSONObject(all(c) - id).toString()).apply()
     }
 }

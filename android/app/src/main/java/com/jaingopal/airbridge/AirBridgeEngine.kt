@@ -91,7 +91,6 @@ class AirBridgeEngine private constructor(private val app: Context) {
     private var outgoing: Outgoing? = null                   // phone is sender
     private var progressPercent = -1
     private var lastNotificationUpdate = 0L
-    private var shortcutName: String? = null   // new field, next to the others
 
     // ------------------------------------------------------------------ the parts
 
@@ -110,7 +109,9 @@ class AirBridgeEngine private constructor(private val app: Context) {
             main.post { startLinkFor(sessionId, weAreSender, files, keys) }
         },
         onLinkCancelled = { sessionId -> main.post { cancelLinkFromMac(sessionId) } },
-        onPeerState = { connected, name -> main.post { onPeerState(connected, name) } }
+        onPeerState = { connected, name -> main.post { onPeerState(connected, name) } },
+        onPairRequest = { address, name -> main.post { Notifications.showPairRequest(app, address, name) } },
+        onPairEnded = { main.post { Notifications.cancelPair(app) } }
     )
 
     private val fileTransfer = FileTransfer(
@@ -155,6 +156,11 @@ class AirBridgeEngine private constructor(private val app: Context) {
         }
     }
 
+    fun respondPair(address: String, accept: Boolean) {
+        main.post { Notifications.cancelPair(app); gattServer.respondPair(address, accept) }
+    }
+    fun isConnectedTo(deviceId: String) = gattServer.connectedDeviceId() == deviceId
+
     /** Turns everything off: aborts a running transfer, stops advertising and the GATT server. */
     fun stop() {
         if (!wanted) return
@@ -178,13 +184,20 @@ class AirBridgeEngine private constructor(private val app: Context) {
         bleAdvertiser.stop()
         gattServer.stop()
 
-        ShareTargets.remove(app); shortcutName = null
+        ShareTargets.sync(app, null)
         peerName = null
         current = null
         val off = Status(State.OFF, null)
         status = off
         listeners.forEach { it.onStatusChanged(off) }
         AirBridgeTileService.refresh()
+    }
+
+    fun disconnectMac() {
+        main.post {
+            if (activeSessionId != null) { log("Cancel the transfer first"); return@post }
+            gattServer.disconnectAll()
+        }
     }
 
     // ------------------------------------------------------------------ connection state
@@ -209,11 +222,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         listeners.forEach { it.onStatusChanged(newStatus) }
         AirBridgeTileService.refresh()
         updateNotification()
-        val wantedName = if (state == State.CONNECTED) peerName else null
-        if (wantedName != shortcutName) {
-            shortcutName = wantedName
-            if (wantedName != null) ShareTargets.publish(app, wantedName) else ShareTargets.remove(app)
-        }
+        ShareTargets.sync(app, gattServer.connectedDeviceId())
     }
 
     private fun publishProgress(text: String) {
@@ -360,6 +369,12 @@ class AirBridgeEngine private constructor(private val app: Context) {
             closeOutgoing()
         }
     }
+
+    fun restorePair(address: String) {
+        main.post { gattServer.pairingName(address)?.let { Notifications.showPairRequest(app, address, it) } }
+    }
+
+    fun connectedDeviceId(): String? = gattServer.connectedDeviceId()
 
     // ------------------------------------------------------------------ sending an offer
 

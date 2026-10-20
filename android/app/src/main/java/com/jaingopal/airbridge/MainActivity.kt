@@ -19,6 +19,7 @@ import android.net.Uri
 import android.provider.OpenableColumns 
 import androidx.appcompat.app.AlertDialog
 import androidx.activity.result.PickVisualMediaRequest
+import android.widget.LinearLayout
 
 /**
  * The app screen: a window onto the service. Status card, Turn on/off, Send a file,
@@ -50,6 +51,8 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
     private lateinit var swLog: SwitchCompat
     private lateinit var tvLog: TextView
     private lateinit var scrollLog: ScrollView
+    private lateinit var savedMacsSection: View
+    private lateinit var savedMacsList: LinearLayout     
 
     private var transferring = false
 
@@ -145,6 +148,8 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         swLog = findViewById(R.id.swLog)
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
+        savedMacsSection = findViewById(R.id.savedMacsSection)
+        savedMacsList = findViewById(R.id.savedMacsList)
 
         swPower.setOnClickListener {
             if (swPower.isChecked) turnOn() else AirBridgeService.stop(this)
@@ -180,6 +185,36 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         AirBridgeEngine.removeListener(this)
         AirBridgeLog.removeListener(logListener)
         super.onStop()
+    }
+
+    private fun renderSavedMacs() {
+        val engine = AirBridgeEngine.current
+        val connectedId = engine?.connectedDeviceId()
+        val macs = KnownMacs.all(this).toList().sortedByDescending { it.first == connectedId }
+        savedMacsSection.visibility = if (macs.isEmpty()) View.GONE else View.VISIBLE
+        savedMacsList.removeAllViews()
+        for ((id, name) in macs) {
+            val connected = id == connectedId
+            val row = layoutInflater.inflate(R.layout.item_saved_mac, savedMacsList, false)
+            row.findViewById<TextView>(R.id.tvMacName).apply {
+                text = name
+                setTextColor(getColor(if (connected) R.color.ab_accent else R.color.ab_muted))
+            }
+            row.findViewById<Button>(R.id.btnDisconnectMac).apply {
+                isEnabled = connected && !transferring
+                alpha = if (isEnabled) 1f else 0.4f
+                setOnClickListener { AirBridgeEngine.current?.disconnectMac() }
+            }
+            row.findViewById<Button>(R.id.btnForget).apply {
+                isEnabled = !connected
+                setOnClickListener {
+                    KnownMacs.remove(this@MainActivity, id)
+                    ShareTargets.sync(this@MainActivity, AirBridgeEngine.current?.connectedDeviceId())
+                    renderSavedMacs()
+                }
+            }
+            savedMacsList.addView(row)
+        }
     }
 
     // ------------------------------------------------------------------ debug log
@@ -224,6 +259,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
             progressBar.progress = percent
         }
         updateSendButton(AirBridgeEngine.status)
+        renderSavedMacs() 
     }
 
     // ------------------------------------------------------------------ actions
@@ -300,6 +336,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
 
         swPower.isChecked = status.state != AirBridgeEngine.State.OFF
         updateSendButton(status)
+        renderSavedMacs()
     }
 
     /** "Send a file" works only when a Mac is connected and no transfer is running. */
