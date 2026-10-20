@@ -57,7 +57,7 @@ data class OfferFile(val name: String, val size: Long)
  * (the service keeps running) are still there when you open it again.
  */
 object AirBridgeLog {
-    const val ENABLED = true
+    const val ENABLED = false
     private val lines = ArrayDeque<String>()
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
     private val main = Handler(Looper.getMainLooper())
