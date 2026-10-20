@@ -42,13 +42,13 @@ extension View {
 
 /// Pill-shaped buttons. Use: .buttonStyle(.pill(.danger))
 struct PillButtonStyle: ButtonStyle {
-    enum Kind { case primary, success, danger, secondary }
+    enum Kind { case primary, success, danger, secondary, soft, light }
     var kind: Kind = .primary
     var compact = false
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: compact ? 9 : 12)
+        let shape = RoundedRectangle(cornerRadius: compact ? 9 : 13, style: .continuous)
         return configuration.label
             .font(.system(size: compact ? 12 : 14, weight: .semibold))
             .foregroundStyle(foreground)
@@ -66,12 +66,16 @@ struct PillButtonStyle: ButtonStyle {
         case .primary, .success: return .white
         case .danger: return Theme.red
         case .secondary: return Theme.accent
+        case .soft: return Theme.text
+        case .light: return Color(hex: 0x0E0E10)
         }
     }
     private var fill: Color {
         switch kind {
         case .primary: return Theme.accent
         case .success: return Theme.green
+        case .soft: return Color.white.opacity(0.09)
+        case .light: return Color(hex: 0xF2F2F2)
         default: return .clear
         }
     }

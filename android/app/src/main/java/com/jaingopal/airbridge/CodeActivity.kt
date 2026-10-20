@@ -15,12 +15,12 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
 /**
- * The pop-up that shows the SECURITY CODE. It is a small window on its own, not part of the app
- * screen, and it can show over the lock screen.
+ * The pop-up that shows the SECURITY CODE. Small window of its own, can show over the lock screen.
  *
  *  - RECEIVE mode: code + Decline / Accept. "Accept" is the real acceptance.
  *  - SEND mode: code + Cancel, while the phone waits for the Mac to answer.
@@ -39,15 +39,13 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
         private const val MODE_RECEIVE = "receive"
         private const val MODE_SEND = "send"
 
-        private val CARD = Color.parseColor("#1F242D")
-        private val CODE_BG = Color.parseColor("#14203A")
-        private val TEXT = Color.parseColor("#E8EAED")
-        private val MUTED = Color.parseColor("#9AA0A6")
-        private val ACCENT = Color.parseColor("#4C8DFF")
-        private val GREEN = Color.parseColor("#27AE60")
-        private val RED = Color.parseColor("#EB5757")
+        private val TEXT = Color.parseColor("#F2F2F2")
+        private val MUTED = Color.parseColor("#9A9A9F")
+        private val SOFT_FILL = Color.parseColor("#1FFFFFFF")     // translucent white
+        private val CODE_FILL = Color.parseColor("#12FFFFFF")
+        private val WHITE_FILL = Color.parseColor("#F2F2F2")
+        private val INK = Color.parseColor("#0E0E10")
 
-        /** Opened from the notification when the user taps Accept (or the notification itself). */
         fun receiveIntent(context: Context, offer: AirBridgeEngine.PendingOffer): Intent =
             base(context, MODE_RECEIVE, offer.sessionId, offer.peerName, offer.files, offer.code)
 
@@ -65,7 +63,6 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
             .putExtra(EXTRA_NAMES, files.map { it.name }.toTypedArray())
             .putExtra(EXTRA_SIZES, files.map { it.size }.toLongArray())
             .putExtra(EXTRA_CODE, code)
-            
     }
 
     private var sessionId = ""
@@ -73,13 +70,12 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setShowWhenLocked(true)                 // visible on the lock screen
-        setFinishOnTouchOutside(false)          // a stray tap must not dismiss it
+        setShowWhenLocked(true)
+        setFinishOnTouchOutside(false)
         AirBridgeEngine.addListener(this)
         render(intent)
     }
 
-    // The activity is reused (singleTask), so a new offer arrives here.
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -91,9 +87,6 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
     }
 
     override fun onDestroy() {
-        // Left the screen without answering (back button, swipe away)? The offer is still pending,
-        // so bring the notification back. If it was answered or ended, pendingOffer is already null
-        // and this does nothing.
         if (isReceiveMode && !isChangingConfigurations) {
             AirBridgeEngine.current?.restoreOfferNotification(sessionId)
         }
@@ -113,7 +106,6 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
         val files = names.indices.map { OfferFile(names[it], sizes.getOrElse(it) { 0L }) }
         val code = i.getStringExtra(EXTRA_CODE) ?: "------"
 
-        // Nothing to show if AirBridge was turned off, or the offer has already ended.
         if (engine == null || (mode == MODE_RECEIVE && !engine.hasPendingOffer(sessionId))) {
             Toast.makeText(this, "That request is no longer active", Toast.LENGTH_SHORT).show()
             finish()
@@ -128,139 +120,111 @@ class CodeActivity : Activity(), AirBridgeEngine.Listener {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(26), dp(24), dp(22))
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(28), dp(32), dp(28), dp(26))
         }
 
-        val what = if (files.size > 1) "FILES" else "FILE"
-        root.addView(label(if (isReceive) "INCOMING $what" else "SENDING $what", 12f, ACCENT, bold = true, spacing = 0.15f))
-        root.addView(label(peer, 22f, TEXT, bold = true).apply { setPadding(0, dp(4), 0, dp(16)) })
+        // Who, and what
+        root.addView(label(if (isReceive) "$peer wants to send you" else "Sending to $peer", 14f, MUTED))
 
-        val fileCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(CARD, 14)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-        }
-        files.forEach { fileCard.addView(fileRow(it.name, Formatter.formatFileSize(this, it.size), bold = false)) }
+        val total = Formatter.formatFileSize(this, files.sumOf { it.size })
+        val headline = if (files.size == 1) files[0].name else "${files.size} files"
+        root.addView(
+            label(headline, 21f, TEXT, family = "sans-serif-medium").apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+                setPadding(0, dp(10), 0, dp(2))
+            }
+        )
+        root.addView(label(total, 14f, MUTED))
         if (files.size > 1) {
-            fileCard.addView(fileRow("Total", Formatter.formatFileSize(this, files.sumOf { it.size }), bold = true))
+            val shown = files.take(4)
+            shown.forEach {
+                root.addView(label(it.name, 13f, MUTED).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    setPadding(0, dp(6), 0, 0)
+                })
+            }
+            if (files.size > shown.size) {
+                root.addView(label("+ ${files.size - shown.size} more", 13f, MUTED).apply { setPadding(0, dp(6), 0, 0) })
+            }
         }
-        root.addView(fileCard, LinearLayout.LayoutParams(match, wrap))
 
         // Security code
         root.addView(
-            label("SECURITY CODE", 11f, MUTED, bold = true, spacing = 0.15f).apply { setPadding(0, dp(18), 0, dp(8)) }
+            label("Security code", 12f, MUTED).apply {
+                letterSpacing = 0.06f
+                setPadding(0, dp(30), 0, dp(10))
+            }
         )
-        val codeCard = LinearLayout(this).apply {
-            gravity = Gravity.CENTER
-            background = rounded(CODE_BG, 16, ACCENT)
-            setPadding(dp(12), dp(16), dp(12), dp(16))
-        }
-        codeCard.addView(label(code, 44f, TEXT, bold = true, spacing = 0.12f, mono = true))
-        root.addView(codeCard, LinearLayout.LayoutParams(match, wrap))
+        root.addView(
+            label(code, 42f, TEXT, family = "monospace").apply {
+                letterSpacing = 0.1f
+                background = rounded(CODE_FILL, 20)
+                setPadding(dp(12), dp(20), dp(12), dp(20))
+            },
+            LinearLayout.LayoutParams(match, wrap)
+        )
 
-        // Hint
-        val hint = if (isReceive) {
-            "Accept only if $peer shows exactly the same code."
-        } else {
-            "$peer must show the same code.\nWaiting for it to accept..."
-        }
-        root.addView(label(hint, 14f, MUTED).apply { setPadding(0, dp(14), 0, dp(20)) })
+        root.addView(
+            label(
+                if (isReceive) "Only accept if $peer shows the same code." else "Waiting for $peer to accept...",
+                13f, MUTED
+            ).apply { setPadding(dp(8), dp(16), dp(8), dp(24)) }
+        )
 
         // Buttons
         if (isReceive) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row.addView(
-                pill("Decline", Color.TRANSPARENT, RED, RED) {
-                    engine.respond(sessionId, false)
-                    finish()
-                },
-                LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginEnd = dp(6) }
+                pill("Decline", SOFT_FILL, TEXT) { engine.respond(sessionId, false); finish() },
+                LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginEnd = dp(5) }
             )
             row.addView(
-                pill("Accept", GREEN, Color.WHITE, null) {
-                    engine.respond(sessionId, true)
-                    finish()
-                },
-                LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(6) }
+                pill("Accept", WHITE_FILL, INK, bold = true) { engine.respond(sessionId, true); finish() },
+                LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(5) }
             )
             root.addView(row, LinearLayout.LayoutParams(match, wrap))
         } else {
             root.addView(
-                pill("Cancel", Color.TRANSPARENT, RED, RED) {
-                    engine.cancelOutgoing(sessionId)
-                    finish()
-                },
+                pill("Cancel", SOFT_FILL, TEXT) { engine.cancelOutgoing(sessionId); finish() },
                 LinearLayout.LayoutParams(match, dp(52))
             )
         }
-        setContentView(android.widget.ScrollView(this).apply { addView(root) })   
-    }
-
-    private fun fileRow(name: String, size: String, bold: Boolean) = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(4), 0, dp(4))
-        addView(
-            TextView(context).apply {
-                text = name
-                textSize = 14f
-                setTextColor(TEXT)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-                if (bold) typeface = Typeface.DEFAULT_BOLD
-            },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        addView(
-            TextView(context).apply {
-                text = size
-                textSize = 13f
-                setTextColor(MUTED)
-                setPadding(dp(12), 0, 0, 0)
-            },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
+        setContentView(ScrollView(this).apply { addView(root) })
     }
 
     // ------------------------------------------------------------------ small helpers
 
-    private fun label(
-        value: String, sp: Float, color: Int,
-        bold: Boolean = false, spacing: Float = 0f, mono: Boolean = false
-    ) = TextView(this).apply {
+    private fun label(value: String, sp: Float, color: Int, family: String = "sans-serif") = TextView(this).apply {
         text = value
         textSize = sp
         setTextColor(color)
         gravity = Gravity.CENTER
-        letterSpacing = spacing
-        typeface = when {
-            mono -> Typeface.create(Typeface.MONOSPACE, if (bold) Typeface.BOLD else Typeface.NORMAL)
-            bold -> Typeface.DEFAULT_BOLD
-            else -> Typeface.DEFAULT
-        }
+        typeface = Typeface.create(family, Typeface.NORMAL)
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
-    private fun pill(title: String, fill: Int, textColor: Int, stroke: Int?, onClick: () -> Unit) =
+    private fun pill(title: String, fill: Int, textColor: Int, bold: Boolean = false, onClick: () -> Unit) =
         Button(this).apply {
             text = title
             isAllCaps = false
             textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = Typeface.create(if (bold) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
             setTextColor(textColor)
             stateListAnimator = null
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.parseColor("#33FFFFFF")),
-                rounded(fill, 14, stroke),
+                ColorStateList.valueOf(Color.parseColor("#33808080")),
+                rounded(fill, 26),
                 null
             )
             setOnClickListener { onClick() }
         }
 
-    private fun rounded(fill: Int, radiusDp: Int, stroke: Int? = null) = GradientDrawable().apply {
+    private fun rounded(fill: Int, radiusDp: Int) = GradientDrawable().apply {
         setColor(fill)
         cornerRadius = dp(radiusDp).toFloat()
-        if (stroke != null) setStroke(dp(1), stroke)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()

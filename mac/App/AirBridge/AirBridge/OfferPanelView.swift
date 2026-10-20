@@ -2,131 +2,156 @@ import SwiftUI
 import AppKit
 import Combine
 
-/// The dialogs for incoming files and security codes. They live in their own panel, so they
-/// are visible even when the main window is closed (the app runs in the menu bar).
-///
-///  - Phone sends to the Mac:  "Incoming file" (Decline / Accept), then "Security code" (Decline / Accept).
-///  - Mac sends to the phone:  "Security code" with a Cancel button. Closes by itself when the phone answers.
+/// Incoming file and security code dialogs. They live in their own floating panel, so they are
+/// visible even when the main window is closed (the app runs in the menu bar).
 struct OfferPanelView: View {
     @ObservedObject var client: GattClient
     @State private var codeStep = false
 
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 0) {
             if let offer = client.incomingOffer {
                 if !codeStep { incomingStep(offer) } else { codeStepView(offer) }
             } else if let code = client.senderCode {
                 senderStep(code)
             }
         }
-        .padding(28)
-        .frame(width: 400)
-        .background(Theme.bg)
+        .padding(.horizontal, 28)
+        .padding(.vertical, 28)
+        .frame(width: 340)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.regularMaterial)
+                RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Theme.bg.opacity(0.55))
+            }
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .onReceive(client.$incomingOffer) { offer in
-            if offer == nil { codeStep = false }       // offer cancelled, expired or answered
+            if offer == nil { codeStep = false }
         }
     }
 
     // ---------------------------------------------------------------- steps
 
     private func incomingStep(_ offer: IncomingOffer) -> some View {
-        VStack(spacing: 18) {
-            header(offer.files.count > 1 ? "INCOMING FILES" : "INCOMING FILE", offer.peerName)
+        VStack(spacing: 0) {
+            caption("\(offer.peerName) wants to send you")
+            fileSummary(offer.files)
+                .padding(.top, 10)
 
-            VStack(spacing: 8) {
-                ForEach(Array(offer.files.enumerated()), id: \.offset) { _, f in
-                    fileRow(f.name, ByteCountFormatter.string(fromByteCount: f.size, countStyle: .file), bold: false)
-                }
-                if offer.files.count > 1 {
-                    Divider().overlay(Theme.stroke)
-                    fileRow("Total", ByteCountFormatter.string(fromByteCount: offer.totalSize, countStyle: .file), bold: true)
-                }
-            }
-            .card()
-
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button("Decline") { client.respond(accept: false) }
-                    .buttonStyle(.pill(.danger))
+                    .buttonStyle(.pill(.soft))
                     .keyboardShortcut(.cancelAction)
-                Button("Accept") { codeStep = true }          // only moves on to the code check
-                    .buttonStyle(.pill(.primary))
+                Button("Continue") { codeStep = true }          // only moves on to the code check
+                    .buttonStyle(.pill(.light))
             }
-        }
-    }
-
-    private func fileRow(_ name: String, _ size: String, bold: Bool) -> some View {
-        HStack(spacing: 12) {
-            Text(name)
-                .font(.system(size: 14, weight: bold ? .bold : .medium))
-                .foregroundStyle(Theme.text)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 8)
-            Text(size)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.muted)
+            .padding(.top, 28)
         }
     }
 
     private func codeStepView(_ offer: IncomingOffer) -> some View {
-        VStack(spacing: 18) {
-            header("SECURITY CODE", nil)
-            codeBox(offer.code)
-            Text("Accept only if \(offer.peerName) shows exactly the same code.")
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.muted)
-                .multilineTextAlignment(.center)
+        VStack(spacing: 0) {
+            caption("Security code")
+            codeBox(offer.code).padding(.top, 14)
+            hint("Only accept if \(offer.peerName) shows the same code.")
+                .padding(.top, 16)
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button("Decline") { codeStep = false; client.respond(accept: false) }
-                    .buttonStyle(.pill(.danger))
+                    .buttonStyle(.pill(.soft))
                     .keyboardShortcut(.cancelAction)
                 Button("Accept") { codeStep = false; client.respond(accept: true) }   // the real accept
-                    .buttonStyle(.pill(.success))
+                    .buttonStyle(.pill(.light))
             }
+            .padding(.top, 24)
         }
     }
 
     private func senderStep(_ code: String) -> some View {
-        VStack(spacing: 18) {
-            header("SECURITY CODE", nil)
-            codeBox(code)
-            Text("\(client.connectedName ?? "The phone") must show the same code.\nWaiting for it to accept...")
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.muted)
-                .multilineTextAlignment(.center)
-            ProgressView().controlSize(.small)
+        VStack(spacing: 0) {
+            caption("Security code")
+            codeBox(code).padding(.top, 14)
+            hint("Waiting for \(client.connectedName ?? "the phone") to accept...")
+                .padding(.top, 16)
+            ProgressView().controlSize(.small).padding(.top, 14)
             Button("Cancel") { client.cancelOffer() }
-                .buttonStyle(.pill(.danger))
+                .buttonStyle(.pill(.soft))
+                .keyboardShortcut(.cancelAction)
+                .padding(.top, 22)
         }
     }
 
     // ---------------------------------------------------------------- pieces
 
-    private func header(_ title: String, _ subtitle: String?) -> some View {
-        VStack(spacing: 4) {
-            Text(title)
-                .font(.system(size: 12, weight: .bold))
-                .tracking(2)
-                .foregroundColor(Theme.accent)
-            if let subtitle = subtitle {
-                Text(subtitle)
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(Theme.text)
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundStyle(Theme.muted)
+            .multilineTextAlignment(.center)
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(Theme.muted)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func fileSummary(_ files: [OfferFile]) -> some View {
+        let total = files.reduce(Int64(0)) { $0 + $1.size }
+        let headline = files.count == 1 ? files[0].name : "\(files.count) files"
+        return VStack(spacing: 4) {
+            Text(headline)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.muted)
+            if files.count > 1 {
+                VStack(spacing: 3) {
+                    ForEach(Array(files.prefix(4).enumerated()), id: \.offset) { _, f in
+                        Text(f.name)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if files.count > 4 {
+                        Text("+ \(files.count - 4) more")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                .padding(.top, 8)
             }
         }
     }
 
     private func codeBox(_ code: String) -> some View {
         Text(code)
-            .font(.system(size: 44, weight: .bold, design: .monospaced))
-            .tracking(4)
-            .foregroundColor(Theme.text)
+            .font(.system(size: 40, weight: .light, design: .monospaced))
+            .tracking(3)
+            .foregroundStyle(Theme.text)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 18)
-            .background(RoundedRectangle(cornerRadius: 16).fill(Theme.codeBg))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.accent, lineWidth: 1.5))
+            .padding(.vertical, 20)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+            )
     }
+}
+
+/// Borderless panels cannot become key by default, which would break the Esc shortcut.
+private final class FloatingOfferPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
 }
 
 final class OfferPanelController {
@@ -147,24 +172,24 @@ final class OfferPanelController {
 
     private func show() {
         if panel == nil {
-            let p = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 400, height: 260),
-                styleMask: [.titled, .utilityWindow, .nonactivatingPanel],   // clicking it does not activate the app
+            let p = FloatingOfferPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 340, height: 240),
+                styleMask: [.borderless, .nonactivatingPanel],       // no title bar, clicking does not activate the app
                 backing: .buffered,
                 defer: false
             )
-            p.title = "AirBridge"
-            p.titleVisibility = .hidden
-            p.titlebarAppearsTransparent = true
-            p.backgroundColor = Theme.bgNS
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
             p.isFloatingPanel = true
             p.level = .floating
             p.hidesOnDeactivate = false
             p.becomesKeyOnlyIfNeeded = true
+            p.isMovableByWindowBackground = true
             p.isReleasedWhenClosed = false
 
             let host = NSHostingController(rootView: OfferPanelView(client: client))
-            host.sizingOptions = [.preferredContentSize]     // macOS 13+: the panel follows the content size
+            host.sizingOptions = [.preferredContentSize]
             p.contentViewController = host
             p.center()
             panel = p
