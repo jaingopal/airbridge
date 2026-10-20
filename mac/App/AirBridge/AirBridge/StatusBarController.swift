@@ -216,6 +216,9 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     // "In use" = this window is the key window. Switching to another app or the desktop ends it.
     func windowDidBecomeKey(_ notification: Notification) { client.mainWindowActive = true }
-    func windowDidResignKey(_ notification: Notification) { client.mainWindowActive = false }
+    func windowDidResignKey(_ notification: Notification) {
+        client.mainWindowActive = false
+        window?.orderOut(nil)        // hide it; reopen from the menu bar
+    }
     func windowWillClose(_ notification: Notification) { client.mainWindowActive = false }
 }

@@ -47,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if let problem = GattClient.shared.sendClipboardText(text) {
-            error.pointee = problem as NSString        // macOS shows this as an alert
+            error.pointee = problem as NSString
         }
     }
 

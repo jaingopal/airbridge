@@ -25,6 +25,8 @@ object Notifications {
     private const val ID_RESULT = 1003
     const val ID_TRANSFER = 1004
     private const val ID_PAIR = 1005
+    private const val CH_CLIP = "airbridge_clip"
+    private const val ID_CLIP = 1006
 
 
     fun showPairRequest(context: Context, address: String, name: String) {
@@ -98,6 +100,28 @@ object Notifications {
                 description = "Tells you when a transfer is finished or failed"
             }
         )
+
+        manager.createNotificationChannel(
+            NotificationChannel(CH_CLIP, "Clipboard", NotificationManager.IMPORTANCE_MIN).apply {
+                description = "Quietly shows that text was copied from your Mac"
+                setShowBadge(false)
+            }
+        )
+    }
+
+    /** Quiet "text copied" note: no sound, no pop-up, removes itself after 5 seconds. */
+    fun showClipboardReceived(context: Context, name: String) {
+        val notification = NotificationCompat.Builder(context, CH_CLIP)
+            .setSmallIcon(R.drawable.ic_airbridge)
+            .setContentTitle("Copied from $name")
+            .setContentText("The text is on your clipboard")
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(5_000)
+            .setContentIntent(openApp(context))
+            .build()
+        context.getSystemService(NotificationManager::class.java).notify(ID_CLIP, notification)
     }
 
     private fun openApp(context: Context): PendingIntent =

@@ -160,6 +160,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
             chooseSource()
         }
         btnCancelTransfer.setOnClickListener { AirBridgeEngine.current?.cancelTransfer() }
+        findViewById<Button>(R.id.btnHideIdle).setOnClickListener { openIdleNotificationSettings() }
 
         setupLogSection()
 
@@ -286,7 +287,7 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         offerToHideIdleNotification()
     }
 
-    /** Opens the "AirBridge idle" channel settings once, so the user can switch it off. */
+    /** First start only: opens the channel settings once. */
     private fun offerToHideIdleNotification() {
         if (Prefs.askedHideIdle(this)) return
         Notifications.createChannels(this)
@@ -296,6 +297,12 @@ class MainActivity : AppCompatActivity(), AirBridgeEngine.Listener {
         if (blocked) return
         Prefs.setAskedHideIdle(this)
         Toast.makeText(this, "Switch off \"AirBridge idle\" to hide the idle notification", Toast.LENGTH_LONG).show()
+        openIdleNotificationSettings()
+    }
+
+    /** Opens the "AirBridge idle" notification settings, any time. */
+    private fun openIdleNotificationSettings() {
+        Notifications.createChannels(this)
         startActivity(
             Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)

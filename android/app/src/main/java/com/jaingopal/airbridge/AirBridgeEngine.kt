@@ -170,7 +170,7 @@ class AirBridgeEngine private constructor(private val app: Context) {
         val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("AirBridge", text))
         log("Clipboard text received from $name (${text.length} characters)")
-        Notifications.showResult(app, "Copied from $name", "The text is on your clipboard.")
+        Notifications.showClipboardReceived(app, name)
     }
 
     // ------------------------------------------------------------------ on / off

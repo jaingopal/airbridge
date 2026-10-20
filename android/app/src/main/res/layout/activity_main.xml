@@ -79,6 +79,13 @@
             android:enabled="false"
             android:text="Send a file to the Mac" />
 
+        <Button
+            android:id="@+id/btnHideIdle"
+            style="@style/AbButton.Secondary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Hide idle notification" />
 
         <LinearLayout
             android:id="@+id/savedMacsSection"

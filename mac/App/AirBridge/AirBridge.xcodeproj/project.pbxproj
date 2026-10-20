@@ -54,12 +54,20 @@
 			);
 			target = 14C61F6E30854FDB00A99B9B /* AirBridgeFinder */;
 		};
+		14C61FAF3087514800A99B9B /* Exceptions for "AirBridge" folder in "AirBridge" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 14C61F2D30854F4600A99B9B /* AirBridge */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		14C61F3030854F4600A99B9B /* AirBridge */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
+				14C61FAF3087514800A99B9B /* Exceptions for "AirBridge" folder in "AirBridge" target */,
 				14C61FA4308552B900A99B9B /* Exceptions for "AirBridge" folder in "AirBridgeFinder" target */,
 			);
 			path = AirBridge;
@@ -374,6 +382,7 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = AirBridge/Info.plist;
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Used to let your phone find this Mac";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -409,6 +418,7 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = AirBridge/Info.plist;
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Used to let your phone find this Mac";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
